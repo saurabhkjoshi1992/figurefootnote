@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Library</h1>
+{% if not docs %}
+<p class="muted">No documents yet. Run <code>figurefootnote ingest PATH_OR_URL</code>.</p>
+{% else %}
+<table class="grid">
+  <thead><tr>
+    <th>Document</th><th>Pages</th><th>Page status</th><th>Active build</th>
+    <th>Version (sha256)</th><th>Parser / OCR</th><th>Builds</th>
+  </tr></thead>
+  <tbody>
+  {% for d in docs %}
+  <tr>
+    <td>{% if d.build_id %}<a href="/documents/{{ d.key }}/pages/1">{{ d.key }}</a>{% else %}{{ d.key }}{% endif %}
+        {% if d.title %}<div class="muted small">{{ d.title }}</div>{% endif %}</td>
+    <td>{{ d.page_count or "–" }}</td>
+    <td>{% for s, n in (d.page_status or {}).items() %}<span class="badge st-{{ s }}">{{ s }} {{ n }}</span> {% endfor %}</td>
+    <td>{% if d.build_id %}<code class="small">{{ d.build_id|string|truncate(13, true, "…") }}</code>{% else %}<span class="badge st-parser_failed">none</span>{% endif %}</td>
+    <td><code class="small">{{ (d.sha256 or "")[:12] }}</code></td>
+    <td class="small">{{ d.parser_version or "" }}<br>{{ d.ocr_engine or "" }}</td>
+    <td>{{ d.build_count }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

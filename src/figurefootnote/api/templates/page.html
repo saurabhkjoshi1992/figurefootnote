@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% set p = page %}
+{% set q = "?build=" ~ build.id %}
+{% block title %}{{ doc.key }} · p{{ p.page_no }} · figurefootnote{% endblock %}
+{% block body %}
+<section class="meta">
+  <div>
+    <h1>{{ doc.key }} <span class="muted">page {{ p.page_no }} / {{ page_count }}</span></h1>
+    {% if doc.title %}<div class="muted">{{ doc.title }}</div>{% endif %}
+  </div>
+  <nav class="pager">
+    {% if p.page_no > 1 %}<a href="/documents/{{ doc.key }}/pages/{{ p.page_no - 1 }}{{ q }}">← prev</a>{% endif %}
+    {% if p.page_no < page_count %}<a href="/documents/{{ doc.key }}/pages/{{ p.page_no + 1 }}{{ q }}">next →</a>{% endif %}
+  </nav>
+</section>
+
+<section class="facts">
+  <span class="badge st-{{ build.status }}">build {{ build.status }}</span>
+  {% if build.status != "active" %}<span class="badge warn">not the active build</span>{% endif %}
+  <span>build <code>{{ build.id }}</code></span>
+  <span>sha256 <code>{{ build.sha256[:16] }}…</code></span>
+  <span>{{ build.parser_version }}</span>
+  <span>OCR: {{ build.ocr_engine or "off" }}</span>
+  <details class="builds"><summary>{{ builds|length }} build(s)</summary>
+    <ul>{% for b in builds %}
+      <li><a href="/documents/{{ doc.key }}/pages/{{ p.page_no }}?build={{ b.id }}">{{ b.id|string|truncate(13, true, "…") }}</a>
+        <span class="badge st-{{ b.status }}">{{ b.status }}</span> sha {{ b.sha256[:10] }} · {{ b.started_at.strftime("%Y-%m-%d %H:%M") }}</li>
+    {% endfor %}</ul>
+  </details>
+</section>
+
+<section class="facts">
+  <span class="badge st-{{ p.extraction_status }}">{{ p.extraction_status }}</span>
+  <span>text source: <b>{{ p.text_source }}</b></span>
+  <span>text-layer chars: {{ p.text_layer_chars }}</span>
+  <span>parser cells: {{ p.parser_text_cells }} ({{ p.parser_ocr_cells }} OCR)</span>
+  <span>{{ "%.1f"|format(p.width_pt) }} × {{ "%.1f"|format(p.height_pt) }} pt</span>
+  <span>/Rotate {{ p.rotation }}</span>
+  <span class="muted">coords: {{ p.coord_space }}</span>
+  {% if p.status_detail %}<div class="detail">{{ p.status_detail }}</div>{% endif %}
+</section>
+
+<div class="split">
+  <div class="viewer">
+    {% if p.render_artifact_id %}
+    <div class="sheet" style="aspect-ratio: {{ p.width_pt }} / {{ p.height_pt }}">
+      <img src="/artifacts/{{ p.render_artifact_id }}" alt="Render of page {{ p.page_no }}">
+      <svg viewBox="0 0 {{ p.width_pt }} {{ p.height_pt }}" preserveAspectRatio="none">
+        {% for e in elements if e.bbox_l is not none and e.kind != "page_text" %}
+        <a href="#el-{{ e.id }}">
+          <rect id="box-{{ e.id }}" class="box k-{{ e.kind }}" x="{{ e.bbox_l }}" y="{{ e.bbox_t }}"
+                width="{{ e.bbox_r - e.bbox_l }}" height="{{ e.bbox_b - e.bbox_t }}"
+                style="stroke: {{ kind_color(e.kind) }}"><title>#{{ e.seq }} {{ e.kind }}</title></rect>
+          <text x="{{ e.bbox_l }}" y="{{ e.bbox_t - 1.5 }}" style="fill: {{ kind_color(e.kind) }}">{{ e.seq }}</text>
+        </a>
+        {% endfor %}
+      </svg>
+    </div>
+    <p class="small muted">Render at {{ p.render_dpi }} dpi ({{ p.render_w }}×{{ p.render_h }} px).
+      <a href="/artifacts/{{ p.render_artifact_id }}">open full page</a></p>
+    {% else %}
+    <div class="missing">No render stored for this page ({{ p.extraction_status }}).</div>
+    {% endif %}
+  </div>
+
+  <ol class="elements">
+    {% for e in elements %}
+    <li id="el-{{ e.id }}" class="el">
+      <div class="el-head">
+        <a class="seq" href="#el-{{ e.id }}" style="background: {{ kind_color(e.kind) }}">{{ e.seq }}</a>
+        <b>{{ e.kind }}</b>
+        {% if e.source_label and e.source_label != e.kind %}<span class="muted small">({{ e.source_label }})</span>{% endif %}
+        {% if e.content_layer != "body" %}<span class="badge">{{ e.content_layer }}</span>{% endif %}
+        <span class="method">{{ e.extraction_method }}</span>
+        {% if e.crop_status != "not_applicable" %}<span class="badge crop-{{ e.crop_status }}">{{ e.crop_status }}</span>{% endif %}
+      </div>
+      {% if e.kind == "table" and e.payload.cells %}
+        <table class="ev-table">
+          {% for row in table_rows(e.payload) %}
+          <tr>{% for c in row %}
+            {% set tag = "th" if c.column_header or c.row_header else "td" %}
+            <{{ tag }} rowspan="{{ c.rs }}" colspan="{{ c.cs }}"{% if c.row_section %} class="section"{% endif %}>{{ c.text }}</{{ tag }}>
+          {% endfor %}</tr>
+          {% endfor %}
+        </table>
+        <div class="small muted">{{ e.payload.num_rows }}×{{ e.payload.num_cols }} grid · header rows {{ e.payload.header_rows }}</div>
+      {% elif e.text %}
+        <div class="text">{{ e.text }}</div>
+      {% endif %}
+      {% if e.kind == "picture" and e.payload.child_texts %}
+        <div class="small"><span class="muted">printed text inside figure:</span>
+          {% for t in e.payload.child_texts %}<code>{{ t.text }}</code> {% endfor %}</div>
+      {% endif %}
+      {% if e.crop_artifact_id %}
+        <a href="/artifacts/{{ e.crop_artifact_id }}"><img class="crop" src="/artifacts/{{ e.crop_artifact_id }}" alt="crop of element {{ e.seq }}"></a>
+      {% endif %}
+      {% for lk in e.links %}
+        <div class="link small">{% if lk.direction == "out" %}{{ lk.relation }} →{% else %}{{ lk.relation }} of ←{% endif %}
+          <a href="/documents/{{ doc.key }}/pages/{{ lk.page_no }}{{ q }}#el-{{ lk.element_id }}">#{{ lk.seq }}</a>
+          <span class="muted">({{ lk.method }})</span></div>
+      {% endfor %}
+      <div class="small muted prov">
+        {% if e.bbox_l is not none %}bbox [{{ "%.1f"|format(e.bbox_l) }}, {{ "%.1f"|format(e.bbox_t) }}, {{ "%.1f"|format(e.bbox_r) }}, {{ "%.1f"|format(e.bbox_b) }}]{% else %}no bbox{% endif %}
+        {% if e.source_ref %}· {{ e.source_ref }}{% if e.part_index %} part {{ e.part_index }}{% endif %}{% endif %}
+        · <a href="/api/elements/{{ e.id }}">provenance json</a>
+      </div>
+    </li>
+    {% else %}
+    <li class="muted">No elements on this page.</li>
+    {% endfor %}
+  </ol>
+</div>
+
+{% if p.raw_text %}
+<details class="raw"><summary>PDF text layer ({{ p.text_layer_chars }} chars)</summary><pre>{{ p.raw_text }}</pre></details>
+{% endif %}
+
+<script>
+  // Highlight the region that matches the URL fragment (#el-<id>).
+  function mark() {
+    document.querySelectorAll("rect.box.on").forEach(r => r.classList.remove("on"));
+    const id = location.hash.replace("#el-", "");
+    const r = id && document.getElementById("box-" + id);
+    if (r) r.classList.add("on");
+  }
+  window.addEventListener("hashchange", mark); mark();
+</script>
+{% endblock %}

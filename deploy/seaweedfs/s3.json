@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "figurefootnote-dev",
+      "credentials": [{"accessKey": "ff-dev-access", "secretKey": "ff-dev-secret"}],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

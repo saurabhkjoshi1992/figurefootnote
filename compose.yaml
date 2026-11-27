@@ -1,0 +1,78 @@
+# Minimal stage-1 stack. Ports bind to localhost only.
+# Postgres + pgvector: metadata, active-build pointers (later FTS + vectors).
+# SeaweedFS: S3-compatible object store for PDFs, renders, crops, parser output.
+name: figurefootnote
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17-bookworm
+    environment:
+      POSTGRES_USER: ff
+      POSTGRES_PASSWORD: ff
+      POSTGRES_DB: figurefootnote
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "ff", "-d", "figurefootnote"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.55
+    # One container running master + volume + filer + S3 gateway.
+    command: >
+      server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0
+      -master.volumeSizeLimitMB=1024
+      -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+    ports: ["127.0.0.1:8333:8333"]
+    volumes:
+      - seaweed:/data
+      - ./deploy/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  # One-shot schema migration; the read-only API never migrates itself.
+  migrate:
+    profiles: ["app"]
+    build: .
+    image: figurefootnote:dev
+    command: ["figurefootnote", "migrate"]
+    env_file:
+      - path: .env  # provider keys etc. live here (gitignored); optional
+        required: false
+    environment: &app-env
+      FF_DATABASE_URL: postgresql://ff:ff@postgres:5432/figurefootnote
+      FF_S3_ENDPOINT: http://seaweedfs:8333
+      FF_S3_ACCESS_KEY: ff-dev-access
+      FF_S3_SECRET_KEY: ff-dev-secret
+      FF_S3_BUCKET: figurefootnote
+      HF_HOME: /models/hf
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: "no"
+
+  api:
+    profiles: ["app"]
+    image: figurefootnote:dev
+    command: ["figurefootnote", "serve", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      - path: .env
+        required: false
+    environment: *app-env  # takes precedence over values from .env
+    ports: ["127.0.0.1:8000:8000"]
+    volumes:
+      - models:/models
+      - ./data:/app/data:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      seaweedfs: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+
+volumes:
+  pgdata:
+  seaweed:
+  models:

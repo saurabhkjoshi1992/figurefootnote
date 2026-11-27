@@ -1,0 +1,158 @@
+# ADR 0001: Architecture for figurefootnote
+
+- Status: accepted (stage 1 implemented; later stages planned)
+- Date: 2026-11-27
+
+## Context
+
+figurefootnote is a general-purpose multimodal RAG application over ordinary PDFs: reports, manuals, papers and scans. Every answer must point back to the page or region that supports it. Three things follow from that:
+
+- Extraction has to preserve evidence, not just text.
+- Rebuilding an index must never break what users are reading.
+- The answer provider must be swappable without re-indexing.
+
+The code has to stay framework-light and explainable. The first deployment is one API process with a shared, read-only demo library.
+
+## Decisions
+
+### 1. One Python package, three entry points
+
+The package `figurefootnote` exposes:
+
+- an offline ingestion CLI;
+- an evaluation CLI (stage 2);
+- a FastAPI app.
+
+Shared code covers config, the DB, storage and parsing models. Ingestion runs offline, in its own process and on CPU, so it never competes with serving or with a GPU.
+
+### 2. PostgreSQL + pgvector as the system of record
+
+Postgres owns all metadata, the active-build pointers, and (from stage 2) full-text search and text embeddings. One transactional store means the index is activated by one row swap, and lexical and dense retrieval can never point at different builds.
+
+At demo scale (≤ 10⁶ vectors) pgvector HNSW is sufficient. A dedicated vector DB (Qdrant) stays a stage-6 experiment, justified only if measured retrieval misses or latency require it.
+
+Image: `pgvector/pgvector:0.8.7-pg17-bookworm`.
+
+### 3. SeaweedFS for objects (kept, with justification)
+
+SeaweedFS (`chrislusf/seaweedfs:4.55`, Apache-2.0) runs as a single container (`server -s3`). It stores:
+
+- source PDFs, content-addressed by sha256;
+- page renders and crops;
+- versioned parser output and build manifests.
+
+Alternatives considered:
+
+- **MinIO**: its community edition went into maintenance mode and stopped publishing free images and binaries in 2025, which is a supply risk for a reproducible stack.
+- **Garage**: needs cluster-layout bootstrapping even for one node.
+- **RustFS**: still young.
+- **A plain filesystem**: would not match the S3 deployment target.
+
+Access goes through a ~6-method `ObjectStore` protocol (boto3, path-style), so the backend can be swapped with a config change. Objects are never served directly. The API proxies them by artifact ID, so the store stays internal.
+
+### 4. Docling for layout-aware parsing; pypdfium2 for pixels and the text layer
+
+Docling 2.154.0 is pinned exactly, and so is its layout model: Docling's default revision for it is the moving ref `main`, so `FF_LAYOUT_MODEL_REVISION` pins a commit. Every build records the component versions (docling, docling-core, docling-ibm-models, docling-parse, rapidocr, onnxruntime, pypdfium2), the pipeline options, and a fingerprint of both. Features were verified against the pinned version (see `parsing/docling_parser.py`):
+
+- bbox origin;
+- rotated-page space;
+- table cell header flags;
+- picture child texts;
+- per-page errors;
+- OCR mode and cell `from_ocr` flags.
+
+pypdfium2 renders every page ourselves, at a configured DPI, so vector-drawn figures are always visible pixels. It also extracts the PDF's own text layer, which is kept even when Docling fails.
+
+### 5. OCR only where needed, with an explicit engine
+
+Docling's default OCR mode (`pdf_aware_layout_regions`) OCRs only layout regions without PDF text cells. Docling's "auto" engine choice depends on what happens to be installed, so we configure **RapidOCR on onnxruntime** explicitly and record it per build. OCR attribution is kept per page (OCR vs text-layer cell counts) and per element (`extraction_method` ends in `+ocr` or `+pdf_text`).
+
+### 6. Coordinates
+
+Every bbox is stored in **PDF points, top-left origin, in displayed page space** (after `/Rotate`). This is the space of our renders and of Docling's output for rotated pages, which was verified with a landscape-in-portrait fixture.
+
+Pages keep:
+
+- the raw `/Rotate` value;
+- the unrotated MediaBox;
+- the displayed size;
+- the convention name (`coord_space`).
+
+If the parser's page size disagrees with pdfium's, bboxes are scaled and the page records why.
+
+### 7. Data model: evidence first, derived later
+
+```
+documents ─< document_versions (sha256, source object) ─< builds ─< pages ─< elements
+                                                           │                  ├─ element_links
+                                                           └─< artifacts      └─ (stage 2) representations ─< embeddings
+active_builds: document_id → build_id   (the only pointer readers follow)
+ingest_requests: audit of every import attempt
+```
+
+- **Evidence** consists of pages, elements and artifacts. Each element is one parser item × one region and stores:
+  - kind, plus the parser's own label;
+  - bbox;
+  - verbatim text;
+  - structured payload (table cells with header flags; text printed inside figures);
+  - extraction method;
+  - crop status.
+
+  The parser revision lives on the build.
+- **Derived values** (stage 2) live in separate tables and always reference an evidence element and a build. They record their method and model revision. This covers figure descriptions, chart data, chunks and embeddings. Generated descriptions are never stored as evidence.
+
+### 8. Builds are staged, validated and atomically activated
+
+A build writes its rows under a fresh `build_id`, which no reader follows until activation.
+
+- **Document identity.** Bytes are identified by sha256. An explicit `--document-key` means "a new version of that document". A key derived from the file name never attaches to an existing document; it gets a hash suffix instead, because names like `main.pdf` collide across unrelated PDFs.
+- **Validation** checks structural invariants before activation:
+  - every page rendered;
+  - bboxes inside their pages, with an upper limit on how many may be dropped;
+  - crops stored or explicitly falling back to the page;
+  - parser output stored.
+- **Activation** is one transaction holding the document row lock:
+  1. Only the document's newest version is auto-activated. A build of an older version ends `ready` and needs an explicit `builds activate`.
+  2. A regression gate compares degradation rates (failed pages, dropped bboxes, visual fallbacks) with the build being replaced. Because it runs under the lock, the baseline is never stale.
+  3. The pointer `active_builds.build_id` is swapped and both statuses are updated.
+- **Re-imports** of known bytes are no-ops. With the same pipeline fingerprint they are logged as `duplicate`; with a different one, as `stale_pipeline`, with a hint to `--rebuild`. Bad input is logged as `rejected`.
+- **Failed builds** never touch the pointer.
+- **Crashed builds** are detected without timeouts. The owner holds a session advisory lock on its build ID, so `builds reap` marks a staging build `abandoned` exactly when that lock is free.
+- **Superseded builds** stay available for pinned requests and rollback.
+
+### 9. Secrets and provider keys
+
+Provider API keys go in `.env`, which is gitignored:
+- `FF_OPENAI_API_KEY`, `FF_ANTHROPIC_API_KEY`, `FF_GEMINI_API_KEY` (from stage 2 on);
+- the per-stage provider and model are chosen by name (`FF_VLM_PROVIDER`, `FF_ANSWER_PROVIDER`).
+
+They are loaded as `SecretStr`, so they never appear in logs, `repr` or CLI output. Compose passes `.env` to the app containers via `env_file`. Keys are never written into `compose.yaml`, the Dockerfile or the image; production injects the same variables from a secret store. `FF_LOCAL_ONLY=true` disables every hosted provider, even if a key is present.
+
+### 10. API: one process, read-only, pinned per request
+
+- Each request resolves the build ID once, then scopes every query to it.
+- DB connections are pooled and read-only (`default_transaction_read_only=on`), and released before any object streaming.
+- Handlers are sync functions in FastAPI's threadpool, so blocking I/O stays off the event loop.
+- Limits (pool size) are per process.
+
+### 11. Later stages (planned, not implemented)
+
+- **Embeddings**: local BGE text embeddings, batched after enrichment and chunking.
+  - What gets embedded: prose chunks, header-aware table row groups, page text, and visual descriptions.
+  - Each embedding stores the model revision and build ID. Queries use the matching query encoder.
+  - Changing the answer provider never re-indexes.
+- **Retrieval**: lexical and dense results merged with RRF, then grouped by evidence ID, with parent-context expansion under text and image budgets.
+- **Answer service**: one contract with four implementations: a hosted vision provider, vLLM, Ollama, and a deterministic fake.
+  - Profiles declare each model's capabilities and limits.
+  - Local-only mode never calls the cloud.
+  - Citations are validated against the evidence IDs that were supplied.
+- **Concurrency**: bounded queues per backend, deadlines, 429 responses with Retry-After, disconnect handling, and accounting for streamed generations.
+- **Direct page-image embeddings**: a later, measured experiment only.
+
+## Consequences
+
+- One Postgres and one object store to operate, and no ORM or migration framework. Migrations are numbered SQL files applied by a ~40-line runner under an advisory lock.
+- Parser upgrades are routine: bump the pin, the fingerprint changes, then `ingest --rebuild`. The validation gate protects the active build.
+- Heuristic caption and footnote links are English-label based and marked `heuristic.*`. Unlinked captions are still stored as evidence.
+- CPU-only parsing is slow for long documents. Stage 1 makes no throughput claims.
+- torch and torchvision are declared as direct dependencies, sourced from the PyTorch CPU index on Linux. PyPI torch 2.15 pulls CUDA wheels even on aarch64, and the CPU index cut the image from 21.2 GB to 4.78 GB (measured). GPU serving in stage 4 runs in separate vLLM/Ollama processes, not in this package.

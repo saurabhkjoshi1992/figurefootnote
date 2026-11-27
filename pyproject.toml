@@ -1,0 +1,68 @@
+[project]
+name = "figurefootnote"
+version = "0.1.0"
+description = "Multimodal PDF RAG: layout-aware ingestion with inspectable evidence"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "docling==2.154.0",
+    # Direct so the CPU-index source below applies (uv sources only affect direct deps).
+    "torch>=2.2",
+    "torchvision",
+    "pypdfium2>=4.30.0",
+    "pillow>=10.0.0",
+    "psycopg[binary,pool]>=3.2",
+    "boto3>=1.35",
+    "httpx>=0.28",
+    "pydantic-settings>=2.3",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "jinja2>=3.1",
+    "onnxruntime>=1.20",
+]
+
+[project.scripts]
+figurefootnote = "figurefootnote.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "reportlab>=4.2",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/figurefootnote"]
+
+# On Linux, PyPI torch wheels pull CUDA runtimes (x86_64 and, for current torch,
+# aarch64 too: ~3.3 GB of nvidia-* wheels). Ingestion is CPU-only in stage 1, so take
+# torch/torchvision from the PyTorch CPU index on Linux. macOS keeps PyPI wheels.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "unit: pure tests, no services or models",
+    "models: needs Docling layout/table/OCR models (downloads on first run)",
+    "integration: needs Compose Postgres + SeaweedFS",
+]
