@@ -4,7 +4,11 @@ figurefootnote migrate
 figurefootnote ingest PATH_OR_URL [--document-key K] [--title T] [--rebuild] [--allow-degraded]
 figurefootnote builds list [--document K]
 figurefootnote builds activate BUILD_ID          # roll back / forward
-figurefootnote builds reap [--gc]                # abandoned builds of dead processes
+figurefootnote builds reap [--gc]                # abandoned builds/indexes of dead processes
+figurefootnote enrich [--document K] [--rebuild] [--no-reindex]
+figurefootnote reindex [--document K | --build ID]
+figurefootnote search "question" [--document K ...] [--mode hybrid|lexical|dense] [--json]
+figurefootnote eval retrieval --dataset eval/dev.jsonl [--mode M ...] [--no-visual]
 figurefootnote inspect DOCUMENT_KEY [--page N] [--build ID]
 figurefootnote serve [--host H] [--port P]
 """
@@ -15,6 +19,7 @@ import argparse
 import json
 import logging
 import sys
+from pathlib import Path
 from uuid import UUID
 
 from figurefootnote import db
@@ -38,12 +43,16 @@ def cmd_migrate(args, settings) -> int:
 
 def cmd_ingest(args, settings) -> int:
     # Imported lazily: Docling pulls in torch, which the other commands do not need.
+    from figurefootnote.index.service import BuildIndexer
     from figurefootnote.ingest.fetch import FetchError
     from figurefootnote.ingest.pipeline import Ingestor
     from figurefootnote.parsing.docling_parser import DoclingParser
     from figurefootnote.pdf import PdfError
 
-    ingestor = Ingestor(settings, _store(settings), DoclingParser(settings))
+    store = _store(settings)
+    ingestor = Ingestor(
+        settings, store, DoclingParser(settings), BuildIndexer.from_settings(settings, store)
+    )
     try:
         result = ingestor.ingest(
             args.source,
@@ -90,13 +99,19 @@ def cmd_builds(args, settings) -> int:
                 )
             return 0
         if args.builds_cmd == "activate":
-            prev = repo.activate(conn, UUID(args.build_id))
-            print(f"active: {args.build_id} (previous: {prev})")
+            try:
+                prev = repo.activate(conn, UUID(args.build_id))
+            except ValueError as e:
+                print(f"refused: {e}", file=sys.stderr)
+                return 2
+            print(f"active: {args.build_id} with its index (previous: {prev})")
             return 0
         if args.builds_cmd == "reap":
             reaped = repo.reap_abandoned(conn)
             print(f"marked abandoned: {[str(b) for b in reaped]}")
             if args.gc:
+                for iv in repo.gc_index_versions(conn):
+                    print(f"gc index version {iv}: deleted its rows")
                 store = _store(settings)
                 for row in conn.execute(
                     "SELECT id FROM builds WHERE status IN ('failed', 'abandoned')"
@@ -108,6 +123,145 @@ def cmd_builds(args, settings) -> int:
                     print(f"gc {row['id']}: deleted its rows and {n} objects")
             return 0
     return 1
+
+
+def _active_builds(conn, document: str | None) -> list[dict]:
+    sql = "SELECT d.key, a.build_id FROM active_builds a JOIN documents d ON d.id = a.document_id"
+    if document:
+        return conn.execute(sql + " WHERE d.key = %s", (document,)).fetchall()
+    return conn.execute(sql + " ORDER BY d.key").fetchall()
+
+
+def _index_and_activate(conn, indexer, build_id: UUID) -> dict:
+    res = indexer.index(conn, build_id)
+    out = {
+        "index_version_id": str(res.index_version_id),
+        "ok": res.ok,
+        "stats": res.stats,
+        "errors": res.validation.get("errors"),
+    }
+    if res.ok:
+        active = conn.execute(
+            "SELECT 1 FROM active_builds WHERE build_id = %s", (build_id,)
+        ).fetchone()
+        out["activation"] = (
+            repo.activate_index(conn, res.index_version_id)
+            if active
+            else {"activated": False, "reason": "build is not active; index left ready"}
+        )
+    return out
+
+
+def cmd_reindex(args, settings) -> int:
+    from figurefootnote.index.service import BuildIndexer
+
+    indexer = BuildIndexer.from_settings(settings, _store(settings))
+    report = {}
+    with db.connect(settings.database_url) as conn:
+        if args.build:
+            targets = [{"key": None, "build_id": UUID(args.build)}]
+        else:
+            targets = _active_builds(conn, args.document)
+        if not targets:
+            print("nothing to index", file=sys.stderr)
+            return 1
+        for t in targets:
+            report[t["key"] or str(t["build_id"])] = _index_and_activate(
+                conn, indexer, t["build_id"]
+            )
+    print(json.dumps(report, indent=2, default=str))
+    return 0 if all(r["ok"] for r in report.values()) else 2
+
+
+def cmd_enrich(args, settings) -> int:
+    from figurefootnote.enrich.describer import CallBudget
+    from figurefootnote.index.service import BuildIndexer
+
+    indexer = BuildIndexer.from_settings(settings, _store(settings))
+    budget = CallBudget(settings.vlm_max_calls_per_run, settings.vlm_max_cost_per_run)
+    report = {}
+    with db.connect(settings.database_url) as conn:
+        targets = _active_builds(conn, args.document)
+        if not targets:
+            print("nothing to enrich", file=sys.stderr)
+            return 1
+        for t in targets:
+            stats = indexer.enrich(
+                conn, t["build_id"], budget=budget, only_missing=not args.rebuild
+            )
+            entry = {"build_id": str(t["build_id"]), "enrichment": stats}
+            if not args.no_reindex:
+                entry["index"] = _index_and_activate(conn, indexer, t["build_id"])
+            report[t["key"]] = entry
+    report["_run"] = {"model_calls": budget.calls, "cap": budget.max_calls}
+    print(json.dumps(report, indent=2, default=str))
+    failed = [
+        k
+        for k, v in report.items()
+        if isinstance(v, dict) and v.get("index", {}).get("ok") is False
+    ]
+    return 2 if failed else 0
+
+
+def cmd_search(args, settings) -> int:
+    from figurefootnote import retrieval
+    from figurefootnote.index.embedding import BgeEmbedder
+
+    embedder = BgeEmbedder.from_settings(settings)
+    with db.connect(settings.database_url, read_only=True) as conn:
+        res = retrieval.search(
+            conn,
+            embedder,
+            settings,
+            args.question,
+            documents=args.document or None,
+            mode=args.mode,
+            limit=args.limit,
+            exclude_kinds=["visual"] if args.no_visual else [],
+        )
+    if args.json:
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+    for w in res["warnings"]:
+        print("warning:", w, file=sys.stderr)
+    for r in res["results"]:
+        ranks = " ".join(f"{k}={v}" for k, v in r["scores"].items())
+        derived = (
+            f"  [derived: {', '.join(r['derived_from_model'])}]" if r["derived_from_model"] else ""
+        )
+        print(
+            f"{r['rank']:>2}. {r['kind']:<8} {r['document_key']} p{r['page_no']} {ranks}{derived}"
+        )
+        print(f"    {r['region_url']}")
+        if r["matched_rows"]:
+            print(f"    rows {r['matched_rows']}")
+        print("    " + r["excerpt"][:200].replace("\n", " / "))
+    return 0
+
+
+def cmd_eval(args, settings) -> int:
+    from figurefootnote import evaluation
+    from figurefootnote.index.embedding import BgeEmbedder
+
+    embedder = BgeEmbedder.from_settings(settings)
+    with db.connect(settings.database_url, read_only=True) as conn:
+        try:
+            out = evaluation.run(
+                conn,
+                embedder,
+                settings,
+                Path(args.dataset),
+                modes=args.mode or ["lexical", "dense", "hybrid"],
+                no_visual=args.no_visual,
+                out_root=Path(args.out),
+                allow_held_out=args.allow_held_out,
+            )
+        except PermissionError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 2
+    print((out / "report.md").read_text())
+    print(f"written to {out}")
+    return 0
 
 
 def cmd_inspect(args, settings) -> int:
@@ -194,6 +348,33 @@ def build_parser() -> argparse.ArgumentParser:
     br = bsub.add_parser("reap")
     br.add_argument("--gc", action="store_true", help="also delete failed/abandoned builds")
 
+    en = sub.add_parser("enrich", help="classify/describe figures of active builds, then reindex")
+    en.add_argument("--document")
+    en.add_argument("--rebuild", action="store_true", help="redo annotations (cache still used)")
+    en.add_argument("--no-reindex", action="store_true")
+
+    ri = sub.add_parser("reindex", help="build a new index version (no re-parsing)")
+    g = ri.add_mutually_exclusive_group()
+    g.add_argument("--document")
+    g.add_argument("--build", help="index this build (activated only if it is active)")
+
+    se = sub.add_parser("search", help="ranked evidence for a question")
+    se.add_argument("question")
+    se.add_argument("--document", action="append", help="scope (repeatable); default: library")
+    se.add_argument("--mode", choices=["hybrid", "lexical", "dense"], default="hybrid")
+    se.add_argument("--limit", type=int, default=10)
+    se.add_argument("--no-visual", action="store_true")
+    se.add_argument("--json", action="store_true")
+
+    ev = sub.add_parser("eval", help="evaluation")
+    evsub = ev.add_subparsers(dest="eval_cmd", required=True)
+    er = evsub.add_parser("retrieval", help="retrieval metrics on a labelled dataset")
+    er.add_argument("--dataset", required=True)
+    er.add_argument("--mode", action="append", choices=["hybrid", "lexical", "dense"])
+    er.add_argument("--no-visual", action="store_true")
+    er.add_argument("--out", default="eval/runs")
+    er.add_argument("--allow-held-out", action="store_true")
+
     ins = sub.add_parser("inspect", help="print a page's extracted evidence")
     ins.add_argument("document_key")
     ins.add_argument("--page", type=int, default=1)
@@ -216,6 +397,10 @@ def main(argv: list[str] | None = None) -> int:
         "migrate": cmd_migrate,
         "ingest": cmd_ingest,
         "builds": cmd_builds,
+        "enrich": cmd_enrich,
+        "reindex": cmd_reindex,
+        "search": cmd_search,
+        "eval": cmd_eval,
         "inspect": cmd_inspect,
         "serve": cmd_serve,
     }

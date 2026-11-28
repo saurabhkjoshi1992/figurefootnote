@@ -45,3 +45,17 @@ svg text { font: 7px ui-monospace, monospace; }
 table.grid { border-collapse: collapse; width: 100%; }
 table.grid th, table.grid td { border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
 @media (max-width: 900px) { .split { grid-template-columns: 1fr; } .viewer { position: static; } }
+
+.derived { margin-top: 8px; padding: 6px 8px; border-left: 3px solid #845ef7; background: #f8f0fc; }
+.derived-head { font-weight: 600; font-size: 12px; margin-bottom: 2px; }
+.gen { color: #5f3dc4; }
+.vs-printed { background: #d3f9d8; }
+.vs-estimated { background: #fff3bf; }
+.vs-unknown { background: #e9ecef; }
+.st-ok, .st-active, .st-ready { background: #d3f9d8; }
+.st-skipped_policy, .st-skipped_budget, .st-skipped_filter, .st-skipped_capability { background: #e9ecef; }
+.rep { border-top: 1px solid var(--line); padding: 4px 0; }
+.rep pre { white-space: pre-wrap; margin: 2px 0; font-size: 12px; }
+form.search { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+form.search input[type=text] { flex: 1; min-width: 280px; padding: 4px 6px; }
+.results { padding-left: 20px; }

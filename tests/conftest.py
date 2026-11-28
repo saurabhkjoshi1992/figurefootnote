@@ -5,6 +5,9 @@
   Compose services; they are skipped with a clear reason when the services are down.
 * A session-wide caching parser avoids re-running Docling on identical bytes; tests that
   need a misbehaving parser wrap it.
+* Stage 2: integration tests index with the real pinned BGE model, a fake figure
+  classifier and a fake describer. Test settings disable the hosted provider, so no test
+  can reach a provider even when .env configures one.
 """
 
 from __future__ import annotations
@@ -92,6 +95,11 @@ def service_settings() -> Settings:
         update={
             "database_url": _with_db(base.database_url, test_db),
             "s3_bucket": f"ff-test-{uuid.uuid4().hex[:10]}",
+            "vlm_provider": None,
+            "vlm_model": None,
+            "openai_api_key": None,
+            "anthropic_api_key": None,
+            "gemini_api_key": None,
         }
     )
     store = S3ObjectStore.from_settings(settings)
@@ -121,15 +129,39 @@ def conn(service_settings):
 def clean(service_settings, store, conn):
     """Empty tables and bucket so content-addressed imports start fresh in every test."""
     conn.execute(
-        "TRUNCATE element_links, elements, pages, artifacts, active_builds, builds,"
+        "TRUNCATE embeddings_768, representation_evidence, representations, active_indexes,"
+        " index_versions, element_annotations, annotation_results,"
+        " element_links, elements, pages, artifacts, active_builds, builds,"
         " document_versions, ingest_requests, documents CASCADE"
     )
     store.delete_prefix("")
     yield
 
 
+@pytest.fixture(scope="session")
+def bge():
+    from figurefootnote.index.embedding import BgeEmbedder
+
+    return BgeEmbedder.from_settings(Settings())
+
+
 @pytest.fixture
-def ingestor(service_settings, store, docling_parser, clean):
+def describer():
+    from figurefootnote.enrich.describer import FakeDescriber
+
+    return FakeDescriber()
+
+
+@pytest.fixture
+def indexer(service_settings, store, bge, describer):
+    from figurefootnote.enrich.classifier import FakeFigureClassifier
+    from figurefootnote.index.service import BuildIndexer
+
+    return BuildIndexer(service_settings, store, bge, FakeFigureClassifier(), describer)
+
+
+@pytest.fixture
+def ingestor(service_settings, store, docling_parser, indexer, clean):
     from figurefootnote.ingest.pipeline import Ingestor
 
-    return Ingestor(service_settings, store, docling_parser)
+    return Ingestor(service_settings, store, docling_parser, indexer)

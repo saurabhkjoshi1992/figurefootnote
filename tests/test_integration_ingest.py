@@ -167,9 +167,9 @@ def test_parser_crash_on_rebuild_keeps_previous_build(ingestor, conn, store, pdf
         def parse(self, path):  # the adapter's contract: report failure, don't raise
             return ParsedDocument.total_failure(self.name, self.version, "boom", None)
 
-    bad = Ingestor(ingestor.settings, store, TotalFailure(ingestor.parser)).ingest(
-        str(pdfs["report"]), rebuild=True
-    )
+    bad = Ingestor(
+        ingestor.settings, store, TotalFailure(ingestor.parser), ingestor.indexer
+    ).ingest(str(pdfs["report"]), rebuild=True)
     assert bad.outcome == "failed" and bad.build_status == "failed"
     assert "regression gate" in bad.message and bad.validation["gate"]["regressions"]
     assert active_build(conn, "report") == good.build_id
@@ -188,7 +188,7 @@ def test_parser_crash_on_rebuild_keeps_previous_build(ingestor, conn, store, pdf
 
 
 def test_first_build_of_unparseable_document_is_still_inspectable(
-    conn, store, pdfs, clean, service_settings, docling_parser
+    conn, store, pdfs, clean, service_settings, docling_parser, indexer
 ):
     from figurefootnote.ingest.pipeline import Ingestor
     from figurefootnote.parsing.model import ParsedDocument
@@ -197,7 +197,9 @@ def test_first_build_of_unparseable_document_is_still_inspectable(
         def parse(self, path):
             return ParsedDocument.total_failure(self.name, self.version, "boom", None)
 
-    r = Ingestor(service_settings, store, TotalFailure(docling_parser)).ingest(str(pdfs["report"]))
+    r = Ingestor(service_settings, store, TotalFailure(docling_parser), indexer).ingest(
+        str(pdfs["report"])
+    )
     assert r.build_status == "active"  # no previous build to protect
     assert r.validation["warnings"]
 

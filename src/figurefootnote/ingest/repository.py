@@ -176,28 +176,61 @@ def mark_failed(
     )
 
 
-def _swap_pointer(conn: psycopg.Connection, document_id: UUID, build_id: UUID) -> UUID | None:
-    """Point the document at build_id and update both builds' statuses (caller holds tx)."""
+def _swap_pointer(
+    conn: psycopg.Connection, document_id: UUID, build_id: UUID, index_version_id: UUID
+) -> UUID | None:
+    """Point the document at build_id *and* its index version, updating the statuses of
+    both builds and both index versions (caller holds the transaction and the document
+    row lock). Readers see either the old pair or the new pair, never a mix."""
     prev = conn.execute(
         "SELECT build_id FROM active_builds WHERE document_id = %s", (document_id,)
     ).fetchone()
     prev_id = prev["build_id"] if prev else None
-    if prev_id == build_id:
-        return prev_id
-    conn.execute(
-        "INSERT INTO active_builds (document_id, build_id) VALUES (%s, %s)"
-        " ON CONFLICT (document_id) DO UPDATE"
-        " SET build_id = EXCLUDED.build_id, activated_at = now()",
-        (document_id, build_id),
-    )
-    if prev_id:
-        conn.execute("UPDATE builds SET status = 'superseded' WHERE id = %s", (prev_id,))
-    conn.execute(
-        "UPDATE builds SET status = 'active', activated_at = now(),"
-        " finished_at = COALESCE(finished_at, now()) WHERE id = %s",
-        (build_id,),
-    )
+    prev_ix = conn.execute(
+        "SELECT index_version_id FROM active_indexes WHERE document_id = %s", (document_id,)
+    ).fetchone()
+    prev_ix_id = prev_ix["index_version_id"] if prev_ix else None
+
+    if prev_id != build_id:
+        conn.execute(
+            "INSERT INTO active_builds (document_id, build_id) VALUES (%s, %s)"
+            " ON CONFLICT (document_id) DO UPDATE"
+            " SET build_id = EXCLUDED.build_id, activated_at = now()",
+            (document_id, build_id),
+        )
+        if prev_id:
+            conn.execute("UPDATE builds SET status = 'superseded' WHERE id = %s", (prev_id,))
+        conn.execute(
+            "UPDATE builds SET status = 'active', activated_at = now(),"
+            " finished_at = COALESCE(finished_at, now()) WHERE id = %s",
+            (build_id,),
+        )
+    if prev_ix_id != index_version_id:
+        conn.execute(
+            "INSERT INTO active_indexes (document_id, index_version_id) VALUES (%s, %s)"
+            " ON CONFLICT (document_id) DO UPDATE"
+            " SET index_version_id = EXCLUDED.index_version_id, activated_at = now()",
+            (document_id, index_version_id),
+        )
+        if prev_ix_id:
+            conn.execute(
+                "UPDATE index_versions SET status = 'superseded' WHERE id = %s", (prev_ix_id,)
+            )
+        conn.execute(
+            "UPDATE index_versions SET status = 'active', activated_at = now() WHERE id = %s",
+            (index_version_id,),
+        )
     return prev_id
+
+
+def _activatable_index(conn: psycopg.Connection, build_id: UUID) -> UUID | None:
+    row = conn.execute(
+        "SELECT id FROM index_versions WHERE build_id = %s"
+        " AND status IN ('ready', 'active', 'superseded')"
+        " ORDER BY (status = 'active') DESC, created_at DESC LIMIT 1",
+        (build_id,),
+    ).fetchone()
+    return row["id"] if row else None
 
 
 def _lock_build_document(conn: psycopg.Connection, build_id: UUID) -> dict:
@@ -228,7 +261,33 @@ def activate(conn: psycopg.Connection, build_id: UUID) -> UUID | None:
                 f"build {build_id} is {row['status']}; only validated, ready or "
                 "superseded builds can be activated"
             )
-        return _swap_pointer(conn, row["document_id"], build_id)
+        ix = _activatable_index(conn, build_id)
+        if ix is None:
+            raise ValueError(
+                f"build {build_id} has no ready index version; run "
+                f"`figurefootnote reindex --build {build_id}` first"
+            )
+        return _swap_pointer(conn, row["document_id"], build_id, ix)
+
+
+def activate_index(conn: psycopg.Connection, index_version_id: UUID) -> dict:
+    """Swap only active_indexes, for a ready index of the document's *active* build
+    (`figurefootnote reindex`). If the build stopped being active meanwhile, the index
+    stays 'ready' and nothing is swapped."""
+    with conn.transaction():
+        iv = conn.execute(
+            "SELECT build_id, status FROM index_versions WHERE id = %s", (index_version_id,)
+        ).fetchone()
+        if iv is None or iv["status"] != "ready":
+            raise ValueError(f"index version {index_version_id} is not ready")
+        row = _lock_build_document(conn, iv["build_id"])
+        active = conn.execute(
+            "SELECT build_id FROM active_builds WHERE document_id = %s", (row["document_id"],)
+        ).fetchone()
+        if active is None or active["build_id"] != iv["build_id"]:
+            return {"activated": False, "reason": "build is not the document's active build"}
+        _swap_pointer(conn, row["document_id"], iv["build_id"], index_version_id)
+        return {"activated": True, "reason": "activated"}
 
 
 def build_quality(conn: psycopg.Connection, build_id: UUID) -> dict[str, float]:
@@ -269,7 +328,12 @@ class Activation:
 
 
 def activate_checked(
-    conn: psycopg.Connection, build_id: UUID, *, allow_degraded: bool, tolerance: float
+    conn: psycopg.Connection,
+    build_id: UUID,
+    index_version_id: UUID,
+    *,
+    allow_degraded: bool,
+    tolerance: float,
 ) -> Activation:
     """Activate a freshly validated build, if it should become the document's answer.
 
@@ -279,11 +343,18 @@ def activate_checked(
          otherwise it becomes 'ready' (valid, inactive; use `builds activate`).
       2. regression gate: no degradation rate may exceed the active build's by more
          than `tolerance`, unless allow_degraded. A first build has no baseline.
+    The build's index version (already validated, status 'ready') is swapped in with it;
+    a build that is not activated leaves its index 'ready' (or 'failed' with the build).
     """
     with conn.transaction():
         row = _lock_build_document(conn, build_id)
         if row["status"] != "validated":
             raise ValueError(f"build {build_id} is {row['status']}, expected validated")
+        ix = conn.execute(
+            "SELECT build_id, status FROM index_versions WHERE id = %s", (index_version_id,)
+        ).fetchone()
+        if ix is None or ix["build_id"] != build_id or ix["status"] != "ready":
+            raise ValueError(f"index version {index_version_id} is not a ready index of {build_id}")
         newest = conn.execute(
             "SELECT id FROM document_versions WHERE document_id = %s"
             " ORDER BY imported_at DESC, id DESC LIMIT 1",
@@ -317,6 +388,10 @@ def activate_checked(
             if worse and not allow_degraded:
                 reason = "regression gate: " + "; ".join(worse) + " (use --allow-degraded)"
                 conn.execute(
+                    "UPDATE index_versions SET status = 'failed', error = %s WHERE id = %s",
+                    (reason, index_version_id),
+                )
+                conn.execute(
                     "UPDATE builds SET status = 'failed', error = %s, finished_at = now(),"
                     " validation = COALESCE(validation, '{}'::jsonb) || jsonb_build_object("
                     "'gate', %s::jsonb) WHERE id = %s",
@@ -328,7 +403,7 @@ def activate_checked(
             " || jsonb_build_object('gate', %s::jsonb) WHERE id = %s",
             (Jsonb(gate), build_id),
         )
-        prev_id = _swap_pointer(conn, row["document_id"], build_id)
+        prev_id = _swap_pointer(conn, row["document_id"], build_id, index_version_id)
         return Activation(True, "active", prev_id, "activated", gate)
 
 
@@ -371,15 +446,60 @@ def reap_abandoned(conn: psycopg.Connection) -> list[UUID]:
                     reaped.append(row["id"])
             finally:
                 advisory_unlock(conn, key)
+    for row in conn.execute("SELECT id FROM index_versions WHERE status = 'staging'").fetchall():
+        key = lock_key("index", row["id"])
+        if try_advisory_lock(conn, key):
+            try:
+                changed = conn.execute(
+                    "UPDATE index_versions SET status = 'abandoned', finished_at = now(),"
+                    " error = COALESCE(error, 'owner process exited before completion')"
+                    " WHERE id = %s AND status = 'staging' RETURNING id",
+                    (row["id"],),
+                ).fetchone()
+                if changed:
+                    reaped.append(row["id"])
+            finally:
+                advisory_unlock(conn, key)
     return reaped
 
 
+def delete_index_rows(conn: psycopg.Connection, index_version_id: UUID) -> None:
+    """Remove one index version's rows (caller holds the transaction)."""
+    conn.execute("DELETE FROM embeddings_768 WHERE index_version_id = %s", (index_version_id,))
+    conn.execute(
+        "DELETE FROM representation_evidence WHERE representation_id IN"
+        " (SELECT id FROM representations WHERE index_version_id = %s)",
+        (index_version_id,),
+    )
+    conn.execute("DELETE FROM representations WHERE index_version_id = %s", (index_version_id,))
+    conn.execute("DELETE FROM index_versions WHERE id = %s", (index_version_id,))
+
+
+def gc_index_versions(conn: psycopg.Connection) -> list[UUID]:
+    """Delete failed/abandoned index versions (of any build). Never touches the cache."""
+    gone = []
+    for row in conn.execute(
+        "SELECT id FROM index_versions WHERE status IN ('failed', 'abandoned')"
+    ).fetchall():
+        with conn.transaction():
+            delete_index_rows(conn, row["id"])
+        gone.append(row["id"])
+    return gone
+
+
 def delete_build_rows(conn: psycopg.Connection, build_id: UUID) -> None:
-    """Remove a failed/abandoned build's rows (cascades to pages, elements, artifacts)."""
+    """Remove a failed/abandoned build's rows: its index versions, element annotations,
+    links, elements, pages and artifacts. The annotation cache is kept."""
     with conn.transaction():
         status = conn.execute("SELECT status FROM builds WHERE id = %s", (build_id,)).fetchone()
         if status is None or status["status"] not in ("failed", "abandoned"):
             raise ValueError(f"refusing to delete build {build_id} with status {status}")
+        for iv in conn.execute(
+            "SELECT id FROM index_versions WHERE build_id = %s", (build_id,)
+        ).fetchall():
+            delete_index_rows(conn, iv["id"])
+        # annotation_results (the cache) is build-independent and stays.
+        conn.execute("DELETE FROM element_annotations WHERE build_id = %s", (build_id,))
         conn.execute("UPDATE pages SET render_artifact_id = NULL WHERE build_id = %s", (build_id,))
         conn.execute("DELETE FROM element_links WHERE build_id = %s", (build_id,))
         conn.execute("DELETE FROM elements WHERE build_id = %s", (build_id,))

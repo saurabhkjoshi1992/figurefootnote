@@ -112,9 +112,9 @@ class OutOfPageParser:
 
 
 def test_dropped_bboxes_fail_validation_even_on_a_first_build(
-    service_settings, store, docling_parser, conn, pdfs, clean
+    service_settings, store, docling_parser, indexer, conn, pdfs, clean
 ):
-    bad = Ingestor(service_settings, store, OutOfPageParser(docling_parser))
+    bad = Ingestor(service_settings, store, OutOfPageParser(docling_parser), indexer)
     r = bad.ingest(str(pdfs["report"]))
     assert r.outcome == "failed"
     assert any("coordinate convention" in e for e in r.validation["errors"])
@@ -151,7 +151,10 @@ def test_changed_pipeline_is_stale_not_duplicate(ingestor, conn, store, pdfs, do
     first = ingestor.ingest(str(pdfs["report"]))
     before = conn.execute("SELECT count(*) AS n FROM builds").fetchone()["n"]
     changed = Ingestor(
-        ingestor.settings.model_copy(update={"bbox_tolerance_pt": 5.0}), store, docling_parser
+        ingestor.settings.model_copy(update={"bbox_tolerance_pt": 5.0}),
+        store,
+        docling_parser,
+        ingestor.indexer,
     )
     r = changed.ingest(str(pdfs["report"]))
     assert r.outcome == "stale_pipeline" and r.build_id == first.build_id

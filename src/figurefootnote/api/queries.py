@@ -130,3 +130,56 @@ def artifact(conn: psycopg.Connection, artifact_id: UUID) -> dict | None:
         "SELECT id, object_key, content_type, byte_size FROM artifacts WHERE id = %s",
         (artifact_id,),
     ).fetchone()
+
+
+# -- stage 2: derived records and representations -------------------------------------------
+
+
+def index_for_build(conn: psycopg.Connection, build_id: UUID) -> dict | None:
+    """The index version shown with a build: the active one, else the newest usable one."""
+    return conn.execute(
+        "SELECT id, status, chunker_version, embedding_model, embedding_revision, stats"
+        " FROM index_versions WHERE build_id = %s AND status IN ('active', 'ready', 'superseded')"
+        " ORDER BY (status = 'active') DESC, created_at DESC LIMIT 1",
+        (build_id,),
+    ).fetchone()
+
+
+def annotations_for_elements(conn: psycopg.Connection, element_ids: list[UUID]) -> dict:
+    """element_id -> {task: {status, detail, cache_hit, provider, model, output, ...}}."""
+    out: dict = {}
+    if not element_ids:
+        return out
+    for r in conn.execute(
+        "SELECT ea.element_id, ea.task, ea.status, ea.detail, ea.cache_hit,"
+        " r.provider, r.model, r.model_revision, r.prompt_version, r.output, r.latency_ms,"
+        " r.created_at AS produced_at"
+        " FROM element_annotations ea LEFT JOIN annotation_results r ON r.id = ea.result_id"
+        " WHERE ea.element_id = ANY(%s)",
+        (element_ids,),
+    ):
+        out.setdefault(r["element_id"], {})[r["task"]] = r
+    return out
+
+
+def page_representations(conn: psycopg.Connection, index_version_id: UUID, page_id: UUID):
+    return conn.execute(
+        "SELECT r.id, r.ord, r.kind, r.text, r.method, r.token_count, r.derived_from_model,"
+        " r.meta, coalesce(array_agg(re.element_id ORDER BY re.ord)"
+        "   FILTER (WHERE re.element_id IS NOT NULL), '{}') AS element_ids"
+        " FROM representations r"
+        " LEFT JOIN representation_evidence re ON re.representation_id = r.id"
+        " WHERE r.index_version_id = %s AND r.page_id = %s GROUP BY r.id ORDER BY r.ord",
+        (index_version_id, page_id),
+    ).fetchall()
+
+
+def representations_for_element(conn: psycopg.Connection, element_id: UUID) -> list[dict]:
+    return conn.execute(
+        "SELECT r.id, r.kind, r.method, r.token_count, r.derived_from_model, r.meta,"
+        " r.index_version_id, iv.status AS index_status, left(r.text, 300) AS text"
+        " FROM representation_evidence re JOIN representations r ON r.id = re.representation_id"
+        " JOIN index_versions iv ON iv.id = r.index_version_id"
+        " WHERE re.element_id = %s ORDER BY iv.created_at DESC, r.ord",
+        (element_id,),
+    ).fetchall()

@@ -1,4 +1,4 @@
-"""Inspection API and UI (stage 1). One process, read-only database access.
+"""Inspection and search API/UI. One process, read-only database access.
 
 Handlers are plain `def` functions, so FastAPI runs them in its worker threadpool and
 blocking DB/S3 calls never sit on the event loop. Artifact streaming fetches the object
@@ -8,17 +8,20 @@ object is a 404 and a store error a 502, before any status is sent), then stream
 
 from __future__ import annotations
 
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+from figurefootnote import retrieval
 from figurefootnote.api import queries
 from figurefootnote.config import Settings, get_settings
 from figurefootnote.storage import ObjectMissing, ObjectStore, S3ObjectStore
@@ -69,8 +72,22 @@ def table_rows(payload: dict) -> list[list[dict]]:
     return rows
 
 
-def create_app(settings: Settings | None = None, store: ObjectStore | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, store: ObjectStore | None = None, embedder=None
+) -> FastAPI:
     settings = settings or get_settings()
+    embedder_lock = threading.Lock()
+    state = {"embedder": embedder}
+
+    def get_embedder():
+        """The query encoder, loaded on first search (torch is not needed otherwise)."""
+        with embedder_lock:
+            if state["embedder"] is None:
+                from figurefootnote.index.embedding import BgeEmbedder
+
+                state["embedder"] = BgeEmbedder.from_settings(settings)
+            return state["embedder"]
+
     pool = ConnectionPool(
         settings.database_url,
         min_size=1,
@@ -112,7 +129,19 @@ def create_app(settings: Settings | None = None, store: ObjectStore | None = Non
             if view is None:
                 raise HTTPException(404, f"no page {page_no}")
             builds = queries.builds_for_document(conn, doc["id"])
-        return {"doc": doc, "build": b, "builds": builds, "pinned": build is not None, **view}
+            ix = queries.index_for_build(conn, b["id"])
+            reps = queries.page_representations(conn, ix["id"], view["page"]["id"]) if ix else []
+            ann = queries.annotations_for_elements(conn, [e["id"] for e in view["elements"]])
+        return {
+            "doc": doc,
+            "build": b,
+            "builds": builds,
+            "pinned": build is not None,
+            "index": ix,
+            "representations": reps,
+            "annotations": ann,
+            **view,
+        }
 
     @app.get("/healthz")
     def healthz() -> dict:
@@ -151,12 +180,18 @@ def create_app(settings: Settings | None = None, store: ObjectStore | None = Non
             "page": {k: v for k, v in ctx["page"].items() if k != "raw_text"},
             "page_count": ctx["page_count"],
             "elements": ctx["elements"],
+            "index_version_id": ctx["index"]["id"] if ctx["index"] else None,
+            "representations": ctx["representations"],
         }
 
     @app.get("/api/elements/{element_id}")
     def api_element(element_id: UUID) -> dict:
         with pool.connection() as conn:
             row = queries.element_provenance(conn, element_id)
+            if row is not None:
+                ann = queries.annotations_for_elements(conn, [element_id]).get(element_id, {})
+                row["derived"] = list(ann.values())  # labelled with provider and model
+                row["representations"] = queries.representations_for_element(conn, element_id)
         if row is None:
             raise HTTPException(404, "no such element")
         row["page_url"] = (
@@ -164,6 +199,50 @@ def create_app(settings: Settings | None = None, store: ObjectStore | None = Non
             f"?build={row['build_id']}#el-{row['id']}"
         )
         return row
+
+    def _search(q: str, document: list[str] | None, mode: str, limit: int, no_visual: bool):
+        if not q.strip():
+            raise HTTPException(400, "empty query")
+        if mode not in retrieval.MODES:
+            raise HTTPException(400, f"mode must be one of {retrieval.MODES}")
+        emb = get_embedder()
+        with pool.connection() as conn:
+            return retrieval.search(
+                conn,
+                emb,
+                settings,
+                q,
+                documents=document or None,
+                mode=mode,
+                limit=max(1, min(limit, 50)),
+                exclude_kinds=["visual"] if no_visual else [],
+            )
+
+    @app.get("/api/search")
+    def api_search(
+        q: str,
+        document: Annotated[list[str] | None, Query()] = None,
+        mode: str = "hybrid",
+        limit: int = 10,
+        no_visual: bool = False,
+    ) -> dict:
+        return _search(q, document, mode, limit, no_visual)
+
+    @app.get("/search", response_class=HTMLResponse)
+    def search_page(
+        request: Request,
+        q: str = "",
+        document: Annotated[list[str] | None, Query()] = None,
+        mode: str = "hybrid",
+    ):
+        with pool.connection() as conn:
+            docs = queries.list_documents(conn)
+        res = _search(q, document, mode, 10, False) if q.strip() else None
+        return templates.TemplateResponse(
+            request,
+            "search.html",
+            {"q": q, "res": res, "docs": docs, "selected": document or [], "mode": mode},
+        )
 
     @app.get("/artifacts/{artifact_id}")
     def artifact(artifact_id: UUID):

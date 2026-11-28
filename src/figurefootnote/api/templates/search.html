@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}search · figurefootnote{% endblock %}
+{% block body %}
+<h1>Search evidence</h1>
+<form class="search" method="get" action="/search">
+  <input type="text" name="q" value="{{ q }}" placeholder="Ask a question about the library" size="60" autofocus>
+  <select name="mode">{% for m in ["hybrid", "lexical", "dense"] %}<option{% if m == mode %} selected{% endif %}>{{ m }}</option>{% endfor %}</select>
+  <select name="document" multiple size="1" title="scope (none = whole library)">
+    {% for d in docs if d.build_id %}<option value="{{ d.key }}"{% if d.key in selected %} selected{% endif %}>{{ d.key }}</option>{% endfor %}
+  </select>
+  <button>Search</button>
+</form>
+<p class="small muted">Returns ranked evidence, not answers. Results that include generated figure descriptions are marked.</p>
+{% if res %}
+  {% for w in res.warnings %}<div class="detail">{{ w }}</div>{% endfor %}
+  <ol class="results">
+  {% for r in res.results %}
+    <li class="el">
+      <div class="el-head">
+        <b>{{ r.kind }}</b> <a href="{{ r.region_url }}">{{ r.document_key }} · p{{ r.page_no }}</a>
+        {% if r.derived_from_model %}<span class="badge warn">derived: {{ r.derived_from_model|join(", ") }}</span>{% endif %}
+        <span class="method">{% for k, v in r.scores.items() %}{{ k }}={{ v }} {% endfor %}</span>
+      </div>
+      {% if r.matched_rows %}<div class="small muted">matched rows {{ r.matched_rows }}</div>{% endif %}
+      <div class="text small">{{ r.excerpt }}</div>
+      {% if r.crop_url %}<a href="{{ r.crop_url }}"><img class="crop" src="{{ r.crop_url }}" alt="crop"></a>{% endif %}
+      <div class="small muted">bbox {{ r.bbox }} · index {{ r.index_version_id|truncate(13, true, "…") }}</div>
+    </li>
+  {% else %}
+    <li class="muted">No results.</li>
+  {% endfor %}
+  </ol>
+  <p class="small muted">{{ res.timing }}</p>
+{% endif %}
+{% endblock %}

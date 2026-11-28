@@ -18,6 +18,10 @@ HOSTED_PROVIDERS = ("openai", "anthropic", "gemini")
 # Resolved commit of docling-project/docling-layout-heron used for stage 1. docling
 # 2.154.0 defaults to revision "main" (a moving ref), so we pin the commit explicitly.
 LAYOUT_HERON_COMMIT = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
+# Stage 2 models, pinned by commit (resolved 2026-11-28). docling loads the figure
+# classifier at revision "main", so like the layout model it needs an explicit commit.
+FIGURE_CLASSIFIER_COMMIT = "f859dfbff5c9916cd996942d4b0db7fa25808220"
+BGE_BASE_COMMIT = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
 
 
 class Settings(BaseSettings):
@@ -70,6 +74,40 @@ class Settings(BaseSettings):
     vllm_base_url: str = "http://127.0.0.1:8001/v1"  # stage 4
     ollama_base_url: str = "http://127.0.0.1:11434"  # stage 4
     local_only: bool = False  # True: never send document data to a hosted provider
+
+    # --- Stage 2: figure enrichment ----------------------------------------------------
+    figure_classifier_model: str = "docling-project/DocumentFigureClassifier-v2.5"
+    figure_classifier_revision: str = FIGURE_CLASSIFIER_COMMIT
+    vlm_model_revision: str = ""  # hosted models are pinned by a dated model ID instead
+    vlm_max_concurrency: int = 4
+    vlm_max_calls_per_run: int = 150
+    vlm_max_cost_per_run: float | None = None  # needs both prices below
+    vlm_price_input_per_mtok: float | None = None  # USD per 1M input tokens, if known
+    vlm_price_output_per_mtok: float | None = None
+    vlm_timeout_s: float = 90.0
+    vlm_reasoning_effort: str = "low"  # sent to reasoning models; empty = omit
+    vlm_min_area_pt2: float = 2500.0  # smaller figures are not described (~50x50 pt)
+    vlm_skip_classes: list[str] = [
+        "logo", "icon", "signature", "stamp", "qr_code", "bar_code",
+    ]  # fmt: skip
+
+    # --- Stage 2: index and retrieval --------------------------------------------------
+    embedding_model: str = "BAAI/bge-base-en-v1.5"
+    embedding_revision: str = BGE_BASE_COMMIT
+    embedding_batch_size: int = 16
+    embedding_threads: int = 4
+    index_generated_descriptions: bool = True  # False: ablation without VLM descriptions
+    fts_config: str = "english"
+    fts_match: Literal["any", "all"] = "any"  # any: OR of the question's terms
+    retrieval_top_n: int = 50  # per list, before fusion
+    rrf_k: int = 60
+    # exact: scan the active index versions' vectors (btree on index_version_id, then sort).
+    # hnsw: approximate; measured to lose recall once several index versions share the
+    # graph (identical vectors from reindexes), see docs/reports/stage-2.md.
+    dense_search: Literal["exact", "hnsw"] = "exact"
+    hnsw_ef_search: int = 100
+    context_text_tokens: int = 2000
+    context_images: int = 4
 
     def key_for(self, provider: str) -> SecretStr | None:
         """API key for a hosted provider, or None if local-only mode or no key is set."""

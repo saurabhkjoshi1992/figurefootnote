@@ -11,10 +11,12 @@
                      ▼
     validate (structure) ── fail ─► status=failed, active build untouched
                      ▼ ok
+    enrich figures ─► chunk ─► embed ─► validate index ── fail ─► status=failed
+                     ▼ ok (index version 'ready')
     activate_checked (one transaction, document row locked):
       not the newest version of the document ─► status=ready (inactive)
       regression gate vs the *current* active build fails ─► status=failed
-      otherwise swap active_builds.build_id ─► status=active
+      otherwise swap active_builds + active_indexes together ─► status=active
 
 Every attempt is recorded in ingest_requests, including rejected input and crashes.
 A process killed mid-build leaves status=staging with its advisory lock released;
@@ -104,11 +106,20 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+class Indexer(Protocol):
+    """Stage-2 steps before activation (see figurefootnote.index.service.BuildIndexer)."""
+
+    def prepare(self, conn: psycopg.Connection, build_id: UUID) -> Any: ...
+
+
 class Ingestor:
-    def __init__(self, settings: Settings, store: ObjectStore, parser: Parser) -> None:
+    def __init__(
+        self, settings: Settings, store: ObjectStore, parser: Parser, indexer: Indexer
+    ) -> None:
         self.settings = settings
         self.store = store
         self.parser = parser
+        self.indexer = indexer  # a build is never activated without its index
 
     def fingerprint(self) -> str:
         """Hash of everything that changes stored output (not activation policy)."""
@@ -245,6 +256,13 @@ class Ingestor:
                         )
                         + note
                     )
+                    has_index = conn.execute(
+                        "SELECT 1 FROM active_indexes WHERE document_id = %s", (doc_id,)
+                    ).fetchone()
+                    if not has_index:  # e.g. a build made before stage 2
+                        msg += (
+                            f"; no active index: run `figurefootnote enrich --document {doc_key}`"
+                        )
                     repo.log_request(
                         conn,
                         source_uri=fetched.source_uri,
@@ -380,9 +398,36 @@ class Ingestor:
                         summary,
                     )
                 repo.mark_validated(conn, build_id, report.as_dict())
+                prep = self.indexer.prepare(conn, build_id)
+                summary["enrichment"] = prep.enrichment
+                summary["index"] = {
+                    "index_version_id": str(prep.index.index_version_id),
+                    **prep.index.stats,
+                }
+                if not prep.ok:
+                    errs = prep.index.validation.get("errors", [])
+                    repo.mark_failed(
+                        conn,
+                        build_id,
+                        "index validation failed: " + "; ".join(errs[:5]),
+                        {**report.as_dict(), "index": prep.index.validation},
+                    )
+                    return IngestResult(
+                        "failed",
+                        "",
+                        doc_id,
+                        version["id"],
+                        fetched.sha256,
+                        build_id,
+                        "failed",
+                        "index validation failed: " + "; ".join(errs[:5]),
+                        {**report.as_dict(), "index": prep.index.validation},
+                        summary,
+                    )
                 act = repo.activate_checked(
                     conn,
                     build_id,
+                    prep.index.index_version_id,
                     allow_degraded=allow_degraded,
                     tolerance=self.settings.gate_tolerance,
                 )
