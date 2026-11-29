@@ -8,6 +8,10 @@
   <select name="document" multiple size="1" title="scope (none = whole library)">
     {% for d in docs if d.build_id %}<option value="{{ d.key }}"{% if d.key in selected %} selected{% endif %}>{{ d.key }}</option>{% endfor %}
   </select>
+  <select name="collection" title="collection (union with the documents)">
+    <option value="">no collection</option>
+    {% for c in collections %}<option value="{{ c.key }}"{% if c.key == collection %} selected{% endif %}>{{ c.key }}</option>{% endfor %}
+  </select>
   <button>Search</button>
 </form>
 <p class="small muted">Returns ranked evidence, not answers. Results that include generated figure descriptions are marked.</p>

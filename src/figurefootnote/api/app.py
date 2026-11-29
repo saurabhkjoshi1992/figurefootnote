@@ -1,4 +1,9 @@
-"""Inspection and search API/UI. One process, read-only database access.
+"""Inspection, search and answer API/UI. One process.
+
+Every connection is read-only except a separate small write pool used only to store
+answers (`answer/repository.py`: INSERT into answers and answer_citations). Answer
+requests are synchronous; at most FF_ANSWER_MAX_CONCURRENT run per process, and a request
+over that limit gets 503 at once (no queue; real admission control is stage 4).
 
 Handlers are plain `def` functions, so FastAPI runs them in its worker threadpool and
 blocking DB/S3 calls never sit on the event loop. Artifact streaming fetches the object
@@ -12,6 +17,7 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -20,9 +26,14 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
+from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
-from figurefootnote import retrieval
+from figurefootnote import collections_repo, retrieval
+from figurefootnote.answer import repository as answers_repo
+from figurefootnote.answer.validate import MARKER_GROUP, markers_in
 from figurefootnote.api import queries
+from figurefootnote.collections_repo import UnknownScope
 from figurefootnote.config import Settings, get_settings
 from figurefootnote.storage import ObjectMissing, ObjectStore, S3ObjectStore
 
@@ -72,10 +83,54 @@ def table_rows(payload: dict) -> list[list[dict]]:
     return rows
 
 
+class AnswerIn(BaseModel):
+    question: str
+    documents: list[str] | None = None
+    collection: str | None = None
+    images: bool = True
+
+
+def answer_segments(answer: dict) -> list[dict]:
+    """The answer text split into plain text and citation markers, for autoescaped
+    rendering. Valid markers become numbered links to the cited region; markers that were
+    not supplied are shown as invalid. The text itself is never rendered as HTML."""
+    text = answer.get("answer_text") or ""
+    evidence = {e["id"]: e for e in answer.get("evidence") or []}
+    numbers: dict[str, int] = {}
+    out: list[dict] = []
+    pos = 0
+    for m in MARKER_GROUP.finditer(text):
+        if m.start() > pos:
+            out.append({"text": text[pos : m.start()]})
+        for marker in markers_in(m.group()):
+            e = evidence.get(marker)
+            if e is None:
+                out.append({"marker": marker, "invalid": True})
+                continue
+            n = numbers.setdefault(marker, len(numbers) + 1)
+            out.append({"marker": marker, "n": n, "url": e["region_url"]})
+        pos = m.end()
+    if pos < len(text):
+        out.append({"text": text[pos:]})
+    return out
+
+
+_FROM_SETTINGS = object()
+
+
 def create_app(
-    settings: Settings | None = None, store: ObjectStore | None = None, embedder=None
+    settings: Settings | None = None,
+    store: ObjectStore | None = None,
+    embedder=None,
+    answer_provider=_FROM_SETTINGS,
 ) -> FastAPI:
     settings = settings or get_settings()
+    if answer_provider is _FROM_SETTINGS:
+        from figurefootnote.answer.providers import answer_provider_from_settings
+
+        answer_provider = answer_provider_from_settings(settings)  # misconfig fails loudly
+    answer_slots = threading.BoundedSemaphore(max(0, settings.answer_max_concurrent) or 1)
+    answer_limit = max(0, settings.answer_max_concurrent)
     embedder_lock = threading.Lock()
     state = {"embedder": embedder}
 
@@ -99,12 +154,22 @@ def create_app(
         },
         open=False,
     )
+    # The only writable connections: answers and answer_citations (answer/repository.py).
+    write_pool = ConnectionPool(
+        settings.database_url,
+        min_size=0,
+        max_size=max(1, settings.answer_max_concurrent),  # one per answer in flight
+        kwargs={"autocommit": True, "row_factory": dict_row},
+        open=False,
+    )
     store = store or S3ObjectStore.from_settings(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         pool.open(wait=True, timeout=10)
+        write_pool.open(wait=False)
         yield
+        write_pool.close()
         pool.close()
 
     app = FastAPI(title="figurefootnote", lifespan=lifespan)
@@ -200,23 +265,28 @@ def create_app(
         )
         return row
 
-    def _search(q: str, document: list[str] | None, mode: str, limit: int, no_visual: bool):
+    def _search(q: str, document: list[str] | None, mode: str, limit: int, no_visual: bool,
+                collection: str | None = None):  # fmt: skip
         if not q.strip():
             raise HTTPException(400, "empty query")
         if mode not in retrieval.MODES:
             raise HTTPException(400, f"mode must be one of {retrieval.MODES}")
         emb = get_embedder()
         with pool.connection() as conn:
-            return retrieval.search(
-                conn,
-                emb,
-                settings,
-                q,
-                documents=document or None,
-                mode=mode,
-                limit=max(1, min(limit, 50)),
-                exclude_kinds=["visual"] if no_visual else [],
-            )
+            try:
+                return retrieval.search(
+                    conn,
+                    emb,
+                    settings,
+                    q,
+                    documents=document or None,
+                    collection=collection or None,
+                    mode=mode,
+                    limit=max(1, min(limit, 50)),
+                    exclude_kinds=["visual"] if no_visual else [],
+                )
+            except UnknownScope as e:
+                raise HTTPException(404, str(e)) from None
 
     @app.get("/api/search")
     def api_search(
@@ -225,8 +295,9 @@ def create_app(
         mode: str = "hybrid",
         limit: int = 10,
         no_visual: bool = False,
+        collection: str | None = None,
     ) -> dict:
-        return _search(q, document, mode, limit, no_visual)
+        return _search(q, document, mode, limit, no_visual, collection)
 
     @app.get("/search", response_class=HTMLResponse)
     def search_page(
@@ -234,14 +305,120 @@ def create_app(
         q: str = "",
         document: Annotated[list[str] | None, Query()] = None,
         mode: str = "hybrid",
+        collection: str | None = None,
     ):
         with pool.connection() as conn:
             docs = queries.list_documents(conn)
-        res = _search(q, document, mode, 10, False) if q.strip() else None
+            colls = collections_repo.list_all(conn)
+        res = _search(q, document, mode, 10, False, collection) if q.strip() else None
         return templates.TemplateResponse(
             request,
             "search.html",
-            {"q": q, "res": res, "docs": docs, "selected": document or [], "mode": mode},
+            {
+                "q": q,
+                "res": res,
+                "docs": docs,
+                "selected": document or [],
+                "mode": mode,
+                "collections": colls,
+                "collection": collection or "",
+            },
+        )
+
+    # -- answers ------------------------------------------------------------------------
+
+    def _answer(body: AnswerIn) -> dict:
+        from figurefootnote.answer.service import ask
+
+        q = " ".join((body.question or "").split())
+        if not q:
+            raise HTTPException(400, "empty question")
+        if len(q) > settings.answer_max_question_chars:
+            raise HTTPException(400, f"question longer than {settings.answer_max_question_chars}")
+        if answer_limit == 0 or not answer_slots.acquire(blocking=False):
+            raise HTTPException(503, "too many answer requests in progress; retry shortly")
+        try:
+            emb = get_embedder()
+            # The write connection is taken only to store the answer (after the call).
+            with pool.connection() as conn:
+                collections_repo.check_documents(conn, body.documents or [])
+                return ask(conn, store, emb, settings, answer_provider, q,
+                           documents=body.documents or None, collection=body.collection or None,
+                           images=body.images, source="api",
+                           writer=write_pool.connection)  # fmt: skip
+        except UnknownScope as e:
+            raise HTTPException(404, str(e)) from None
+        finally:
+            answer_slots.release()
+
+    def _get_answer(answer_id: UUID) -> dict:
+        with pool.connection() as conn:
+            a = answers_repo.get(conn, answer_id)
+        if a is None:
+            raise HTTPException(404, "no such answer")
+        return a
+
+    @app.post("/api/answers")
+    def api_answer(body: AnswerIn) -> dict:
+        return _answer(body)
+
+    @app.get("/api/answers/{answer_id}")
+    def api_get_answer(answer_id: UUID) -> dict:
+        return _get_answer(answer_id)
+
+    def _ask_form_context(error: str | None = None, form: dict | None = None) -> dict:
+        with pool.connection() as conn:
+            docs = queries.list_documents(conn)
+            colls = collections_repo.list_all(conn)
+            recent = conn.execute(
+                "SELECT id, question, status, model, created_at FROM answers"
+                " ORDER BY created_at DESC LIMIT 10"
+            ).fetchall()
+        return {"docs": docs, "collections": colls, "recent": recent, "error": error,
+                "form": form or {}, "provider": answer_provider}  # fmt: skip
+
+    @app.get("/ask", response_class=HTMLResponse)
+    def ask_page(request: Request):
+        return templates.TemplateResponse(request, "ask.html", _ask_form_context())
+
+    @app.post("/ask")
+    async def ask_submit(request: Request):
+        # A cross-site page must not trigger paid calls: the form only accepts posts from
+        # this origin (browsers send Origin on POST; Referer as a fallback).
+        origin = request.headers.get("origin") or request.headers.get("referer") or ""
+        if origin and urlsplit(origin).netloc != request.url.netloc:
+            raise HTTPException(403, "cross-origin form post refused")
+        # URL-encoded form parsed with the standard library (no multipart dependency).
+        raw = (await request.body()).decode("utf-8", errors="replace")
+        form = parse_qs(raw, keep_blank_values=True)
+        body = AnswerIn(
+            question=(form.get("q") or [""])[0],
+            documents=[d for d in form.get("document", []) if d] or None,
+            collection=(form.get("collection") or [""])[0] or None,
+            images="no_images" not in form,
+        )
+        try:
+            a = await run_in_threadpool(_answer, body)
+        except HTTPException as e:
+            ctx = await run_in_threadpool(_ask_form_context, e.detail, form)
+            return templates.TemplateResponse(request, "ask.html", ctx, status_code=e.status_code)
+        return RedirectResponse(f"/answers/{a['id']}", status_code=303)
+
+    @app.get("/answers/{answer_id}", response_class=HTMLResponse)
+    def answer_page(request: Request, answer_id: UUID):
+        a = _get_answer(answer_id)
+        cited: dict[str, list[dict]] = {}
+        for c in a["citations"]:
+            cited.setdefault(c["marker"], []).append(c)
+        return templates.TemplateResponse(
+            request,
+            "answer.html",
+            {
+                "a": a,
+                "segments": answer_segments(a),
+                "cited": cited,
+                "v": a["validation"] or {},
+            },
         )
 
     @app.get("/artifacts/{artifact_id}")

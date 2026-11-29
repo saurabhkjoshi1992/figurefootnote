@@ -138,6 +138,9 @@ def run(
 
     search_fn = search_fn or retrieval.search
     items, digest = load_dataset(dataset, allow_held_out=allow_held_out)
+    # Unanswerable questions (stage 3, answer eval) have no gold evidence to retrieve.
+    skipped = sum(1 for q in items if not q.get("answerable", True))
+    items = [q for q in items if q.get("answerable", True)]
     exclude = ["visual"] if no_visual else []
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     base = f"{stamp}{'-novisual' if no_visual else ''}"
@@ -166,6 +169,7 @@ def run(
         "dataset": str(dataset),
         "dataset_sha256": digest,
         "questions": len(items),
+        "skipped_unanswerable": skipped,
         "reviewed_questions": sum(1 for q in items if q.get("reviewed")),
         "no_visual": no_visual,
         "modes": {},

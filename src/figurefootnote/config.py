@@ -109,6 +109,20 @@ class Settings(BaseSettings):
     context_text_tokens: int = 2000
     context_images: int = 4
 
+    # --- Stage 3: cited answers (provider/model above; dated model ID = pinned) ----------
+    answer_reasoning_effort: str = "medium"  # sent to reasoning models; empty = omit
+    answer_top_k: int = 8  # evidence items per question
+    answer_image_max_px: int = 1600  # longest side of an image sent to the model
+    answer_max_calls_per_run: int = 150  # HTTP attempts per CLI/eval run (retries count)
+    answer_max_logical_calls: int = 2  # per question: the answer and one repair
+    answer_max_attempts_per_call: int = 3  # HTTP attempts within one logical request
+    answer_max_concurrent: int = 2  # hosted answer calls in flight per API process
+    answer_timeout_s: float = 120.0  # per HTTP attempt
+    answer_max_question_chars: int = 2000
+    answer_max_cost_per_run: float | None = None  # needs both prices below
+    answer_price_input_per_mtok: float | None = None
+    answer_price_output_per_mtok: float | None = None
+
     def key_for(self, provider: str) -> SecretStr | None:
         """API key for a hosted provider, or None if local-only mode or no key is set."""
         if provider not in HOSTED_PROVIDERS or self.local_only:

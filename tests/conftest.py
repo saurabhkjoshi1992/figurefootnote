@@ -97,6 +97,15 @@ def service_settings() -> Settings:
             "s3_bucket": f"ff-test-{uuid.uuid4().hex[:10]}",
             "vlm_provider": None,
             "vlm_model": None,
+            "answer_provider": None,
+            "answer_model": None,
+            # Tests set their own budgets; caps exported in the shell must not leak in.
+            "vlm_max_calls_per_run": 150,
+            "vlm_max_cost_per_run": None,
+            "answer_max_calls_per_run": 150,
+            "answer_max_cost_per_run": None,
+            "answer_max_concurrent": 2,
+            "local_only": False,
             "openai_api_key": None,
             "anthropic_api_key": None,
             "gemini_api_key": None,
@@ -129,7 +138,8 @@ def conn(service_settings):
 def clean(service_settings, store, conn):
     """Empty tables and bucket so content-addressed imports start fresh in every test."""
     conn.execute(
-        "TRUNCATE embeddings_768, representation_evidence, representations, active_indexes,"
+        "TRUNCATE answer_citations, answers, collection_documents, collections,"
+        " embeddings_768, representation_evidence, representations, active_indexes,"
         " index_versions, element_annotations, annotation_results,"
         " element_links, elements, pages, artifacts, active_builds, builds,"
         " document_versions, ingest_requests, documents CASCADE"

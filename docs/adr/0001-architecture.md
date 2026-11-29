@@ -1,7 +1,7 @@
 # ADR 0001: Architecture for figurefootnote
 
-- Status: accepted (stage 1 implemented; later stages planned)
-- Date: 2026-11-27
+- Status: accepted (stages 1–3 implemented)
+- Date: 2026-11-27, updated 2026-11-28 for stage 2 and 2026-11-29 for stage 3
 
 ## Context
 
@@ -27,9 +27,9 @@ Shared code covers config, the DB, storage and parsing models. Ingestion runs of
 
 ### 2. PostgreSQL + pgvector as the system of record
 
-Postgres owns all metadata, the active-build pointers, and (from stage 2) full-text search and text embeddings. One transactional store means the index is activated by one row swap, and lexical and dense retrieval can never point at different builds.
+Postgres owns all metadata, the active-build and active-index pointers, full-text search and text embeddings (stage 2). One transactional store means a build and its index are activated together, by swapping two pointer rows in one transaction, and lexical and dense retrieval can never point at different builds.
 
-At demo scale (≤ 10⁶ vectors) pgvector HNSW is sufficient. A dedicated vector DB (Qdrant) stays a stage-6 experiment, justified only if measured retrieval misses or latency require it.
+Dense search is **exact by default** (stage 2): the active index versions' vectors are selected through a btree on `index_version_id` and sorted by distance, at about 8 ms per library-wide query on the current library. An HNSW index exists and can be used (`FF_DENSE_SEARCH=hnsw`), but stage 2 measured it losing recall once several index versions (with identical vectors from reindexes) share one graph (`docs/reports/stage-2.md` §6.3). A dedicated vector DB (Qdrant) stays a stage-6 experiment, justified only if measured retrieval misses or latency require it.
 
 Image: `pgvector/pgvector:0.8.7-pg17-bookworm`.
 
@@ -84,10 +84,16 @@ If the parser's page size disagrees with pdfium's, bboxes are scaled and the pag
 
 ```
 documents ─< document_versions (sha256, source object) ─< builds ─< pages ─< elements
-                                                           │                  ├─ element_links
-                                                           └─< artifacts      └─ (stage 2) representations ─< embeddings
-active_builds: document_id → build_id   (the only pointer readers follow)
+                                                           │                  └─ element_links
+                                                           ├─< artifacts
+                                                           ├─< element_annotations >─ annotation_results  (stage 2; cache, no build)
+                                                           └─< index_versions ─< representations ─< representation_evidence >─ elements
+                                                                               └< embeddings_768
+active_builds:  document_id → build_id          the pointers readers follow,
+active_indexes: document_id → index_version_id  swapped together
 ingest_requests: audit of every import attempt
+collections ─< collection_documents >─ documents                 (stage 3; a scope)
+answers ─< answer_citations   (stage 3; evidence package and pinned versions in jsonb)
 ```
 
 - **Evidence** consists of pages, elements and artifacts. Each element is one parser item × one region and stores:
@@ -99,7 +105,7 @@ ingest_requests: audit of every import attempt
   - crop status.
 
   The parser revision lives on the build.
-- **Derived values** (stage 2) live in separate tables and always reference an evidence element and a build. They record their method and model revision. This covers figure descriptions, chart data, chunks and embeddings. Generated descriptions are never stored as evidence.
+- **Derived values** (stage 2) live in separate tables and record their method and model revision. Chunks (`representations`) and embeddings belong to an index version of one build. Figure classifications, descriptions and chart data are stored once per crop in the build-independent cache `annotation_results` (keyed by the crop's sha256 and the model identity), and attached to each build's elements through `element_annotations`. Garbage collection never deletes the cache. Generated descriptions are never stored as evidence.
 
 ### 8. Builds are staged, validated and atomically activated
 
@@ -117,7 +123,8 @@ A build writes its rows under a fresh `build_id`, which no reader follows until 
   3. The pointer `active_builds.build_id` is swapped and both statuses are updated.
 - **Re-imports** of known bytes are no-ops. With the same pipeline fingerprint they are logged as `duplicate`; with a different one, as `stale_pipeline`, with a hint to `--rebuild`. Bad input is logged as `rejected`.
 - **Failed builds** never touch the pointer.
-- **Crashed builds** are detected without timeouts. The owner holds a session advisory lock on its build ID, so `builds reap` marks a staging build `abandoned` exactly when that lock is free.
+- **Crashed builds** are detected without timeouts. The owner holds a session advisory lock on its build ID, so `builds reap` marks a staging build `abandoned` exactly when that lock is free. Since stage 2 the same applies to staging index versions (lock per index version).
+- **Since stage 2, a build is activated only together with a validated index version** (enrich → chunk → embed → validate index → one transaction swapping `active_builds` and `active_indexes`). Rolling back to a build without a usable index is refused.
 - **Superseded builds** stay available for pinned requests and rollback.
 
 ### 9. Secrets and provider keys
@@ -132,21 +139,21 @@ They are loaded as `SecretStr`, so they never appear in logs, `repr` or CLI outp
 
 - Each request resolves the build ID once, then scopes every query to it.
 - DB connections are pooled and read-only (`default_transaction_read_only=on`), and released before any object streaming.
+- **Since stage 3, one exception:** a separate small write pool (at most 2 connections) used only by `answer/repository.py` to INSERT into `answers` and `answer_citations`. Every other API connection stays read-only. A dedicated DB role limited to those two tables is still pending.
 - Handlers are sync functions in FastAPI's threadpool, so blocking I/O stays off the event loop.
 - Limits (pool size) are per process.
 
-### 11. Later stages (planned, not implemented)
+### 11. Stages 2–3 (implemented) and later stages (planned)
 
-- **Embeddings**: local BGE text embeddings, batched after enrichment and chunking.
-  - What gets embedded: prose chunks, header-aware table row groups, page text, and visual descriptions.
-  - Each embedding stores the model revision and build ID. Queries use the matching query encoder.
+- **Embeddings** (implemented): local BGE text embeddings (`bge-base-en-v1.5`, pinned by commit), batched after enrichment and chunking.
+  - What gets embedded: prose chunks, header-aware table row groups, page text, and figure cards (caption, class, printed text, generated description).
+  - Each index version records the chunker version, model and revision, and belongs to one build. Queries use the matching query encoder.
   - Changing the answer provider never re-indexes.
-- **Retrieval**: lexical and dense results merged with RRF, then grouped by evidence ID, with parent-context expansion under text and image budgets.
-- **Answer service**: one contract with four implementations: a hosted vision provider, vLLM, Ollama, and a deterministic fake.
-  - Profiles declare each model's capabilities and limits.
-  - Local-only mode never calls the cloud.
-  - Citations are validated against the evidence IDs that were supplied.
+- **Retrieval** (implemented): lexical (FTS, OR of the question's terms) and dense (exact by default) results merged with RRF, grouped by evidence ID, with context expansion under text and image budgets.
+- **Description cache keyed on context** (stage 3, implemented): a figure description is reused only for the same crop, model, prompt version and context (caption, nearest heading, printed text; not the page number). When the context changed and no call can be made, the previous description stays attached as `ok_stale_context`, marked in figure cards, answer context and the inspector.
+- **Answer service** (stage 3, implemented for OpenAI and a deterministic fake; vLLM and Ollama are stage 4): one contract (`AnswerProvider.answer(request, budget, repair)`), a strict output schema, and deterministic validation of every citation, quote and number against the evidence package that was sent. One repair request on hard errors. Local-only mode or a missing key gives `policy_blocked` with no outbound call. The OpenAI transport (retries, call budget, NUL stripping) is shared with the describer in `providers/`.
 - **Concurrency**: bounded queues per backend, deadlines, 429 responses with Retry-After, disconnect handling, and accounting for streamed generations.
+- **Answer storage** (stage 3, implemented): answers are derived records. Each stores the question, scope, the pinned build and index version per document, the evidence package exactly as sent (text hashes and artifact IDs, not image bytes), the provider, model and prompt version, the full validation report, usage and latency. Valid citations are rows in `answer_citations`; their `element_id` is set NULL if a build is garbage-collected, and the pinned build ID plus page and bbox keep the link meaningful while the build exists. Completed eval answers are cached on (question, evidence, provider, model, prompt, settings).
 - **Direct page-image embeddings**: a later, measured experiment only.
 
 ## Consequences

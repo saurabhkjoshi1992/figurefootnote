@@ -135,7 +135,7 @@ Ingest wall times:
 
 Dataset: `eval/dev.jsonl`, sha256 `36eaed693ed3dd6c…`, 45 questions (14 text, 9 table, 16 figure, 6 scan; 0 reviewed). Settings: top-50 per list, RRF k = 60, FTS `english` with OR matching, exact dense search, region containment ≥ 0.5.
 
-### 4.1 Baseline (run `20261128T162825Z`, on the final `chunk-v3` indexes; identical to the `chunk-v2` run `20261128T160142Z`)
+### 4.1 Baseline (run `20261128T162825Z`, `chunk-v3`; identical to the `chunk-v2` run `20261128T160142Z`)
 
 | Mode | R@1 page | R@5 page | R@10 page | R@1 region | R@5 region | R@10 region | MRR@10 region | nDCG@10 region |
 |---|---|---|---|---|---|---|---|---|
@@ -162,7 +162,7 @@ On this set, hybrid and dense are close. Hybrid is better at R@5, while dense ha
 | Figure cards without generated descriptions (caption, class, printed text; run `20261128T163258Z`) | 0.062 | 0.750 | 0.293 | 0.422 | 0.596 |
 | No figure cards (`--no-visual`, run `20261128T162836Z-novisual`) | 0.000 | 0.188 | 0.073 | 0.400 | 0.517 |
 
-Linked captions are covered by figure cards rather than prose chunks, so removing the cards also removes captions from prose search. The middle row isolates the generated descriptions: without them, most figures are still found within the top 10, but rarely first. Text, table and scan questions are unaffected by either change.
+Linked captions are covered by figure cards rather than prose chunks, so removing the cards also removes captions from prose search. The middle row isolates the generated descriptions: without them, most figures are still found within the top 10, but rarely first. For text, table and scan questions, recall at every k is unchanged by either change. Text MRR@10 moves slightly, from 0.798 to 0.810, because figure cards no longer compete for the top ranks.
 
 ### 4.3 Lexical AND vs OR
 
@@ -171,9 +171,9 @@ With `FF_FTS_MATCH=all` (`websearch_to_tsquery`), lexical region R@10 falls to 0
 ### 4.4 Misses (hybrid, not in top 10 at region level)
 
 - **q027** (NACA chart 20, total-pressure ratio across a normal shock, p. 60): the parser linked the "CHART 19" caption to this figure. The describer took that caption as context and described the chart as chart 19, even though the y axis it read was Pt2/Pt1. A wrong caption link therefore contaminates the generated text (§6.4).
-- **q028** (NACA TABLE II values for M = 1.25–1.30, p. 23): this is the scanned dense table that collapses into 1–2 rows of space-packed numbers (stage-1 failure #4). All TABLE II pages look alike to both indexes; p. 22, 38 and 40 rank first.
+- **q028** (NACA TABLE II values for M = 1.25–1.30, p. 23): this is the scanned dense table that collapses into 1–2 rows of space-packed numbers (stage-1 failure #4). All TABLE II pages look alike to both indexes; in hybrid mode, p. 22, 40 and 13 rank first.
 
-Lexical mode additionally misses three NACA figure questions and the conversion-factor table (q029). Their captions and printed text are OCR-garbled ("calorie imperfeetions", "shoek"), which defeats exact term matching; the dense list recovers them.
+Lexical mode additionally misses two NACA figure questions (q025, q026) and the conversion-factor table (q029); it also misses q027 and q028 like hybrid. Their captions and printed text are OCR-garbled ("calorie imperfeetions", "shoek"), which defeats exact term matching; the dense list recovers them.
 
 ## 5. Dev set status
 
@@ -202,7 +202,8 @@ For a row with one long cell, the chunker repeated the whole cell in every windo
 Each reindex adds new vectors for identical texts to the same table and HNSW graph. Searching a set of older (superseded) index versions, HNSW and an exact scan returned different top-50 lists for 36 of 45 dev questions at `ef_search` 100, and 26 of 45 at 400. On today's active versions they agreed on 45 of 45, but that is not stable.
 - An eval run made before this was found showed dense and hybrid numbers 0.04–0.07 lower at R@1 region, for no content reason.
 - Fix: exact search is now the default (§1, change 4), and the eval report records `dense_search`.
-- All numbers in §4 are from exact search. A restored-index re-run reproduced the baseline exactly.
+- All numbers in §4 are from exact search.
+- The ablations rebuild and then restore the indexes for the three documents with figures. A hybrid-only run on the restored, final indexes (`20261128T163723Z`) reproduced the hybrid baseline exactly. Lexical and dense were not re-run on the final indexes; their numbers come from `20261128T162825Z`, on indexes with identical chunk text.
 
 ### 6.4 Caption context can mislead the describer
 
@@ -241,14 +242,14 @@ It found the following:
 | A `printed` point without `y_text` passed if `y` equalled an axis tick | `printed` now requires `y_text`, whose numbers must all be printed, with `y` among them; unit test |
 | Exact search had no tiebreak at the LIMIT boundary | `representation_id` tiebreak |
 | Nits: `already_ok` counts on the `only_missing` path; NUL in a search query caused a 500; reversed gold bboxes never matched; cost cap without prices never trips | counted; stripped; rejected on load; warning logged |
-| The description cache key ignores the prompt context (caption, heading, printed text), so fixing a wrong caption link later still serves the description written under the wrong caption (§6.4) | **pending**: adding the context to the key changes the cache identity and would re-pay all 51 descriptions; to be decided with the owner |
+| The description cache key ignores the prompt context (caption, heading, printed text), so fixing a wrong caption link later still serves the description written under the wrong caption (§6.4) | **decided (B, 2026-11-28)**: the context becomes part of the cache key, with a free backfill of existing results and a stale-description fallback. Scheduled as the first step of stage 3 (`docs/stage-3-plan.md` §0) |
 
 ## 8. Pending (not executed in this stage)
 
 - **Owner review of `eval/dev.jsonl`.** Until then, §4 is provisional.
 - UI screenshots of the figure panel and search page.
 - Cost estimates: set `FF_VLM_PRICE_INPUT_PER_MTOK` / `FF_VLM_PRICE_OUTPUT_PER_MTOK` to turn them on.
-- Superseded index versions are kept for rollback and never pruned. The `embeddings_768` table holds 10.8k rows for about 1k active ones. A retention policy (for example, keep the last N per build) is open.
+- Superseded index versions are kept for rollback and never pruned. On 2026-11-28 the `embeddings_768` table held 15,897 rows: 1,058 in active index versions, 8,187 in superseded ones, and 6,652 in the failed `chunk-v1` NACA index (§6.2). `builds reap --gc` would remove the failed ones. A retention policy (for example, keep the last N per build) is open.
 - Table crops are not sent to the describer (decision 7). Superscript-flattened and collapsed scanned tables stay weak in text (q028).
 - Model pre-download in the image (`HF_HUB_OFFLINE`): the API container fetches BGE on its first search.
 - Only the `openai` describer is implemented; others raise a clear error.

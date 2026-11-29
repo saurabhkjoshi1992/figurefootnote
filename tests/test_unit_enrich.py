@@ -207,3 +207,28 @@ def test_printed_without_its_text_is_downgraded_even_if_y_equals_a_tick():
     ]}]}}  # fmt: skip
     out, _ = verify_chart(chart, ["0 20 40 60"])
     assert out["chart"]["series"][0]["points"][0]["value_status"] == "estimated"
+
+
+# -- context fingerprint (stage 3, decision B) ----------------------------------------------
+
+
+def test_fingerprint_covers_caption_heading_printed_text_and_ignores_the_page():
+    from figurefootnote.enrich.enrich import context_diff
+
+    base = FigureContext(page_no=3, caption="CHART 19", printed_text=["1.0", "2.0"], heading="H")
+    fp = base.fingerprint()
+    assert len(fp) == 64 and fp == FigureContext(3, "CHART 19", ["1.0", "2.0"], "H").fingerprint()
+    assert FigureContext(60, "CHART 19", ["1.0", "2.0"], "H").fingerprint() == fp  # page ignored
+    for other in (
+        FigureContext(3, "CHART 20", ["1.0", "2.0"], "H"),
+        FigureContext(3, "CHART 19", ["1.0", "2.5"], "H"),
+        FigureContext(3, "CHART 19", ["2.0", "1.0"], "H"),  # order is part of what was sent
+        FigureContext(3, "CHART 19", ["1.0", "2.0"], "Other heading"),
+    ):
+        assert other.fingerprint() != fp
+    assert base.as_record()["page_no"] == 3 and "page_no" not in base.fingerprinted()
+
+    new = FigureContext(60, "CHART 20", ["1.0", "2.0"], "H")
+    assert context_diff(base.as_record(), new) == "caption: 'CHART 19' → 'CHART 20'"
+    assert context_diff(None, new).startswith("context unknown")
+    assert context_diff(new.as_record(), new) == "no difference in the stored context"

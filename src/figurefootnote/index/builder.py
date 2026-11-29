@@ -71,6 +71,7 @@ def load_content(
         for a in annotations.values():
             a.pop("description", None)
             a.pop("description_model", None)
+            a.pop("description_stale", None)
     return BuildContent(pages, elements, links, annotations)
 
 

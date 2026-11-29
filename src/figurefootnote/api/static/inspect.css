@@ -53,9 +53,25 @@ table.grid th, table.grid td { border-bottom: 1px solid var(--line); padding: 6p
 .vs-estimated { background: #fff3bf; }
 .vs-unknown { background: #e9ecef; }
 .st-ok, .st-active, .st-ready { background: #d3f9d8; }
+.st-ok_stale_context { background: #fff3bf; }
 .st-skipped_policy, .st-skipped_budget, .st-skipped_filter, .st-skipped_capability { background: #e9ecef; }
 .rep { border-top: 1px solid var(--line); padding: 4px 0; }
 .rep pre { white-space: pre-wrap; margin: 2px 0; font-size: 12px; }
 form.search { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
 form.search input[type=text] { flex: 1; min-width: 280px; padding: 4px 6px; }
 .results { padding-left: 20px; }
+
+/* stage 3: answers */
+.ask textarea { width: 100%; max-width: 760px; font: inherit; }
+.question { font-size: 20px; }
+.answer-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.answer { font-size: 15px; line-height: 1.55; max-width: 820px; padding: 10px 12px; border-left: 3px solid #1971c2; background: #f8f9fa; white-space: pre-wrap; }
+.answer.unverified { border-left-color: #e03131; }
+.chip { display: inline-block; margin: 0 1px; padding: 0 4px; border-radius: 4px; background: #d0ebff; font-size: 12px; text-decoration: none; vertical-align: super; }
+.chip.invalid { background: #ffe3e3; color: #c92a2a; }
+.evidence .cited { border-left: 3px solid #2b8a3e; }
+.st-answered { background: #d3f9d8; }
+.st-answered_with_warnings, .st-insufficient_evidence { background: #fff3bf; }
+.st-citation_failed, .st-provider_error, .st-budget_exceeded { background: #ffe3e3; }
+.st-no_evidence, .st-policy_blocked { background: #e9ecef; }
+.recent { padding-left: 18px; }

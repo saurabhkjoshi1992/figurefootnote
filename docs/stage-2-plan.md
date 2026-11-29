@@ -94,7 +94,7 @@ One searchable index over one build. It records:
 - `chunker_version`;
 - `embedding_model`, `embedding_revision` (pinned commit), `dim`, `query_instruction`;
 - `fts_config` (e.g. `english`);
-- `status`: `staging`, `ready`, `active`, `superseded` or `failed`;
+- `status`: `staging`, `ready`, `active`, `superseded`, `failed` or `abandoned` (a staging index whose process died, marked by the reaper);
 - `stats`.
 
 #### `representations`
@@ -197,7 +197,7 @@ stage build ─► validate evidence ─► enrich figures ─► chunk ─► e
 ```
 
 - **A document is never searchable on a half-built index.** It also never has a new evidence build without its index.
-- **`figurefootnote reindex [--document K] [--model …]`** builds a new index version for the *active* build and swaps only `active_indexes`.
+- **`figurefootnote reindex [--document K | --build ID]`** builds a new index version for the *active* build and swaps only `active_indexes`. (A `--model` option was planned but not built; the embedding model comes from `FF_EMBEDDING_MODEL` / `FF_EMBEDDING_REVISION`, and a model of another dimension needs a new table.)
 - **Index validation checks:**
   - every page has at least one representation;
   - every table and picture is covered;

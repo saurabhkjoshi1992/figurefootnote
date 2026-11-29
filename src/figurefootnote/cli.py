@@ -6,9 +6,14 @@ figurefootnote builds list [--document K]
 figurefootnote builds activate BUILD_ID          # roll back / forward
 figurefootnote builds reap [--gc]                # abandoned builds/indexes of dead processes
 figurefootnote enrich [--document K] [--rebuild] [--no-reindex]
+figurefootnote enrich --backfill-context         # one-off: context for pre-stage-3 results
 figurefootnote reindex [--document K | --build ID]
-figurefootnote search "question" [--document K ...] [--mode hybrid|lexical|dense] [--json]
+figurefootnote search "question" [--document K ...] [--collection C] [--mode M] [--json]
+figurefootnote ask "question" [--document K ...] [--collection C] [--no-images] [--json]
+figurefootnote answers show ANSWER_ID [--json]
+figurefootnote collections create KEY [--title T] | add KEY DOC... | remove KEY DOC... | list
 figurefootnote eval retrieval --dataset eval/dev.jsonl [--mode M ...] [--no-visual]
+figurefootnote eval answers --dataset eval/dev.jsonl [--limit N] [--kinds K,..] [--no-images]
 figurefootnote inspect DOCUMENT_KEY [--page N] [--build ID]
 figurefootnote serve [--host H] [--port P]
 """
@@ -110,6 +115,17 @@ def cmd_builds(args, settings) -> int:
             reaped = repo.reap_abandoned(conn)
             print(f"marked abandoned: {[str(b) for b in reaped]}")
             if args.gc:
+                pending = conn.execute(
+                    "SELECT count(*) AS n FROM annotation_results"
+                    " WHERE task = 'description' AND context IS NULL"
+                ).fetchone()["n"]
+                if pending:
+                    print(
+                        f"warning: {pending} description result(s) have no stored context;"
+                        " GC may remove the only elements they can be backfilled from"
+                        " (run `figurefootnote enrich --backfill-context` first)",
+                        file=sys.stderr,
+                    )
                 for iv in repo.gc_index_versions(conn):
                     print(f"gc index version {iv}: deleted its rows")
                 store = _store(settings)
@@ -177,10 +193,35 @@ def cmd_enrich(args, settings) -> int:
     from figurefootnote.enrich.describer import CallBudget
     from figurefootnote.index.service import BuildIndexer
 
+    if args.backfill_context:
+        from figurefootnote.enrich.enrich import backfill_context
+
+        with db.connect(settings.database_url) as conn:
+            report = backfill_context(conn)
+        print(json.dumps(report, indent=2))
+        if report["unlinked"]:
+            print(
+                f"warning: {len(report['unlinked'])} description result(s) have no linked"
+                " element; they keep an empty context and serve only as stale fallbacks",
+                file=sys.stderr,
+            )
+        return 0
+
     indexer = BuildIndexer.from_settings(settings, _store(settings))
     budget = CallBudget(settings.vlm_max_calls_per_run, settings.vlm_max_cost_per_run)
     report = {}
     with db.connect(settings.database_url) as conn:
+        pending = conn.execute(
+            "SELECT count(*) AS n FROM annotation_results"
+            " WHERE task = 'description' AND context IS NULL"
+        ).fetchone()["n"]
+        if pending:
+            print(
+                f"warning: {pending} description result(s) predate context keying; without"
+                " `figurefootnote enrich --backfill-context` first, their figures are"
+                " described again (paid calls)",
+                file=sys.stderr,
+            )
         targets = _active_builds(conn, args.document)
         if not targets:
             print("nothing to enrich", file=sys.stderr)
@@ -203,22 +244,140 @@ def cmd_enrich(args, settings) -> int:
     return 2 if failed else 0
 
 
+def cmd_collections(args, settings) -> int:
+    from figurefootnote import collections_repo as coll
+
+    with db.connect(settings.database_url) as conn:
+        try:
+            if args.coll_cmd == "create":
+                made = coll.create(conn, args.key, args.title)
+                print(f"created {args.key}" if made else f"{args.key} already exists")
+            elif args.coll_cmd == "add":
+                print(f"added {coll.add(conn, args.key, args.documents)} to {args.key}")
+            elif args.coll_cmd == "remove":
+                print(f"removed {coll.remove(conn, args.key, args.documents)} from {args.key}")
+            else:
+                for c in coll.list_all(conn):
+                    title = f" ({c['title']})" if c["title"] else ""
+                    print(f"{c['key']}{title}: {', '.join(c['documents']) or '(empty)'}")
+        except (coll.UnknownScope, ValueError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    return 0
+
+
+def _print_answer(a: dict) -> None:
+    print(f"status: {a['status']}" + ("  (cached)" if a.get("cache_hit") else ""))
+    if a["answer_text"]:
+        print()
+        print(a["answer_text"])
+    v = a["validation"] or {}
+    if a["status"] == "citation_failed":
+        print("\nUNVERIFIED: citation errors remain after repair:")
+        for e in v.get("hard_errors", []):
+            print(f"  - {e}")
+    for w in v.get("warnings", []):
+        print(f"warning: {w}")
+    if (a["output"] or {}).get("missing"):
+        print(f"missing: {a['output']['missing']}")
+    if a["error"] and a["status"] not in ("citation_failed",):
+        print(f"error: {a['error']}")
+    ev = {e["id"]: e for e in a["evidence"]}
+    if a["citations"]:
+        print("\ncitations:")
+    seen = set()
+    for c in a["citations"]:
+        if c["marker"] in seen:
+            continue
+        seen.add(c["marker"])
+        e = ev[c["marker"]]
+        marks = []
+        if c["quote_verified"] is not None:
+            marks.append("quote verified" if c["quote_verified"] else "quote NOT found")
+        if c["numbers_supported"] is False:
+            marks.append("numbers not found")
+        if c["derived"]:
+            marks.append("derived")
+        extra = f"  [{', '.join(marks)}]" if marks else ""
+        print(f"  [{c['marker']}] {c['kind']} {c['document_key']} p{c['page_no']}{extra}")
+        print(f"       {e['region_url']}")
+    print(
+        f"\nmodel: {a['provider']}/{a['model']} ({a['prompt_version']})"
+        f"  answer: /answers/{a['id']}  attempts: {a['attempts']}  {a['latency_ms']} ms"
+    )
+
+
+def cmd_ask(args, settings) -> int:
+    from figurefootnote.answer.providers import answer_provider_from_settings
+    from figurefootnote.answer.service import ask
+    from figurefootnote.collections_repo import UnknownScope
+    from figurefootnote.index.embedding import BgeEmbedder
+
+    try:
+        provider = answer_provider_from_settings(settings)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    embedder = BgeEmbedder.from_settings(settings)
+    with db.connect(settings.database_url) as conn:
+        try:
+            a = ask(conn, _store(settings), embedder, settings, provider, args.question,
+                    documents=args.document or None, collection=args.collection,
+                    images=not args.no_images, source="cli")  # fmt: skip
+        except UnknownScope as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    if args.json:
+        print(json.dumps(a, indent=2, default=str))
+    else:
+        _print_answer(a)
+    return (
+        0 if a["status"] in ("answered", "answered_with_warnings", "insufficient_evidence") else 3
+    )
+
+
+def cmd_answers(args, settings) -> int:
+    from figurefootnote.answer import repository
+
+    try:
+        aid = UUID(args.answer_id)
+    except ValueError:
+        print("error: not an answer id", file=sys.stderr)
+        return 2
+    with db.connect(settings.database_url, read_only=True) as conn:
+        a = repository.get(conn, aid)
+    if a is None:
+        print("error: no such answer", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(a, indent=2, default=str))
+    else:
+        _print_answer(a)
+    return 0
+
+
 def cmd_search(args, settings) -> int:
     from figurefootnote import retrieval
+    from figurefootnote.collections_repo import UnknownScope
     from figurefootnote.index.embedding import BgeEmbedder
 
     embedder = BgeEmbedder.from_settings(settings)
     with db.connect(settings.database_url, read_only=True) as conn:
-        res = retrieval.search(
-            conn,
-            embedder,
-            settings,
-            args.question,
-            documents=args.document or None,
-            mode=args.mode,
-            limit=args.limit,
-            exclude_kinds=["visual"] if args.no_visual else [],
-        )
+        try:
+            res = retrieval.search(
+                conn,
+                embedder,
+                settings,
+                args.question,
+                documents=args.document or None,
+                collection=args.collection,
+                mode=args.mode,
+                limit=args.limit,
+                exclude_kinds=["visual"] if args.no_visual else [],
+            )
+        except UnknownScope as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     if args.json:
         print(json.dumps(res, indent=2, default=str))
         return 0
@@ -239,10 +398,39 @@ def cmd_search(args, settings) -> int:
     return 0
 
 
+def _eval_answers(args, settings) -> int:
+    from figurefootnote.answer import evaluation as answer_eval
+    from figurefootnote.answer.providers import answer_provider_from_settings
+    from figurefootnote.index.embedding import BgeEmbedder
+
+    try:
+        provider = answer_provider_from_settings(settings)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    embedder = BgeEmbedder.from_settings(settings)
+    kinds = [k for k in (args.kinds or "").split(",") if k] or None
+    with db.connect(settings.database_url) as conn:
+        try:
+            out = answer_eval.run(
+                conn, _store(settings), embedder, settings, provider, Path(args.dataset),
+                out_root=Path(args.out), limit=args.limit, kinds=kinds,
+                images=not args.no_images, allow_held_out=args.allow_held_out,
+            )  # fmt: skip
+        except PermissionError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 2
+    print((out / "report.md").read_text())
+    print(f"written to {out}")
+    return 0
+
+
 def cmd_eval(args, settings) -> int:
     from figurefootnote import evaluation
     from figurefootnote.index.embedding import BgeEmbedder
 
+    if args.eval_cmd == "answers":
+        return _eval_answers(args, settings)
     embedder = BgeEmbedder.from_settings(settings)
     with db.connect(settings.database_url, read_only=True) as conn:
         try:
@@ -352,6 +540,12 @@ def build_parser() -> argparse.ArgumentParser:
     en.add_argument("--document")
     en.add_argument("--rebuild", action="store_true", help="redo annotations (cache still used)")
     en.add_argument("--no-reindex", action="store_true")
+    en.add_argument(
+        "--backfill-context",
+        action="store_true",
+        help="one-off, no model calls: store the prompt context of older description results"
+        " (run before `builds reap --gc`), then exit",
+    )
 
     ri = sub.add_parser("reindex", help="build a new index version (no re-parsing)")
     g = ri.add_mutually_exclusive_group()
@@ -361,10 +555,35 @@ def build_parser() -> argparse.ArgumentParser:
     se = sub.add_parser("search", help="ranked evidence for a question")
     se.add_argument("question")
     se.add_argument("--document", action="append", help="scope (repeatable); default: library")
+    se.add_argument("--collection", help="scope: a named collection (union with --document)")
     se.add_argument("--mode", choices=["hybrid", "lexical", "dense"], default="hybrid")
     se.add_argument("--limit", type=int, default=10)
     se.add_argument("--no-visual", action="store_true")
     se.add_argument("--json", action="store_true")
+
+    ak = sub.add_parser("ask", help="a cited answer from the evidence (stored)")
+    ak.add_argument("question")
+    ak.add_argument("--document", action="append", help="scope (repeatable); default: library")
+    ak.add_argument("--collection", help="scope: a named collection (union with --document)")
+    ak.add_argument("--no-images", action="store_true", help="send no crops or renders")
+    ak.add_argument("--json", action="store_true")
+
+    an = sub.add_parser("answers", help="stored answers")
+    ansub = an.add_subparsers(dest="answers_cmd", required=True)
+    ash = ansub.add_parser("show")
+    ash.add_argument("answer_id")
+    ash.add_argument("--json", action="store_true")
+
+    co = sub.add_parser("collections", help="named document collections (a scope)")
+    cosub = co.add_subparsers(dest="coll_cmd", required=True)
+    cc = cosub.add_parser("create")
+    cc.add_argument("key")
+    cc.add_argument("--title")
+    for name in ("add", "remove"):
+        ca = cosub.add_parser(name)
+        ca.add_argument("key")
+        ca.add_argument("documents", nargs="+", metavar="DOC")
+    cosub.add_parser("list")
 
     ev = sub.add_parser("eval", help="evaluation")
     evsub = ev.add_subparsers(dest="eval_cmd", required=True)
@@ -374,6 +593,14 @@ def build_parser() -> argparse.ArgumentParser:
     er.add_argument("--no-visual", action="store_true")
     er.add_argument("--out", default="eval/runs")
     er.add_argument("--allow-held-out", action="store_true")
+    ea = evsub.add_parser("answers", help="cited-answer metrics (calls the answer provider)")
+    ea.add_argument("--dataset", required=True)
+    ea.add_argument("--limit", type=int, help="first N questions only")
+    ea.add_argument("--kinds", help="only questions whose first gold kind is in this list,"
+                    " e.g. figure,table")  # fmt: skip
+    ea.add_argument("--no-images", action="store_true", help="ablation: send no images")
+    ea.add_argument("--out", default="eval/runs")
+    ea.add_argument("--allow-held-out", action="store_true")
 
     ins = sub.add_parser("inspect", help="print a page's extracted evidence")
     ins.add_argument("document_key")
@@ -400,6 +627,9 @@ def main(argv: list[str] | None = None) -> int:
         "enrich": cmd_enrich,
         "reindex": cmd_reindex,
         "search": cmd_search,
+        "collections": cmd_collections,
+        "ask": cmd_ask,
+        "answers": cmd_answers,
         "eval": cmd_eval,
         "inspect": cmd_inspect,
         "serve": cmd_serve,

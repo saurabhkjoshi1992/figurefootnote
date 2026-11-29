@@ -109,3 +109,15 @@ def test_reversed_gold_bbox_is_rejected(tmp_path):
     p.write_text(json.dumps(row))
     with pytest.raises(ValueError, match="gold bbox"):
         ev.load_dataset(p)
+
+
+# -- stage 3: answer storage helpers --------------------------------------------------------
+
+
+def test_question_normalisation_and_canonical_json_hash():
+    from figurefootnote.answer.repository import json_sha256, normalise_question, question_sha256
+
+    assert normalise_question("  What   IS\tthe East\nheadcount? ") == "what is the east headcount?"
+    assert question_sha256("What is X?") == question_sha256("what  is x?")
+    assert json_sha256({"b": 1, "a": [1, 2]}) == json_sha256({"a": [1, 2], "b": 1})
+    assert json_sha256({"a": 1}) != json_sha256({"a": 2})

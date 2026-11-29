@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}ask · figurefootnote{% endblock %}
+{% block body %}
+<h1>Ask the library</h1>
+<form class="ask" method="post" action="/ask">
+  <textarea name="q" rows="3" cols="80" placeholder="Ask a question about the documents" required autofocus>{{ (form.get("q") or [""])[0] }}</textarea>
+  <div class="small">
+    scope:
+    <select name="document" multiple size="1" title="documents (none = whole library)">
+      {% for d in docs if d.build_id %}<option value="{{ d.key }}"{% if d.key in form.get("document", []) %} selected{% endif %}>{{ d.key }}</option>{% endfor %}
+    </select>
+    <select name="collection" title="collection (union with the documents)">
+      <option value="">no collection</option>
+      {% for c in collections %}<option value="{{ c.key }}"{% if c.key in form.get("collection", []) %} selected{% endif %}>{{ c.key }} ({{ c.documents|length }})</option>{% endfor %}
+    </select>
+    <label><input type="checkbox" name="no_images" value="1"{% if form.get("no_images") %} checked{% endif %}> no images</label>
+    <button>Ask</button>
+  </div>
+</form>
+{% if error %}<div class="detail warn">{{ error }}</div>{% endif %}
+<p class="small muted">
+  {% if provider %}Answers are written by <b>{{ provider.provider }}/{{ provider.model }}</b> from retrieved evidence only; every citation is checked against the evidence that was sent.
+  {% else %}No answer provider is configured (FF_ANSWER_PROVIDER): questions are stored as <code>policy_blocked</code>.{% endif %}
+</p>
+{% if recent %}
+<h2>Recent answers</h2>
+<ul class="recent">
+  {% for r in recent %}<li><span class="badge st-{{ r.status }}">{{ r.status }}</span> <a href="/answers/{{ r.id }}">{{ r.question|truncate(100) }}</a> <span class="muted small">{{ r.model }} · {{ r.created_at.strftime("%Y-%m-%d %H:%M") }}</span></li>{% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

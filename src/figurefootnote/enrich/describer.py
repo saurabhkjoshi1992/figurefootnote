@@ -9,21 +9,28 @@ The output is JSON validated against `FigureDescription`. Invalid output is retr
   OpenAIDescriber  Chat Completions with a strict JSON schema, over plain httpx
 
 Every HTTP attempt takes one unit from the run's CallBudget, so retries count against
-the cap too. Provider keys are SecretStr and never logged.
+the cap too. Provider keys are SecretStr and never logged. The HTTP transport, budget and
+error type live in `figurefootnote.providers` and are shared with the answerer.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
-import threading
 import time
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
+
+from figurefootnote.providers import policy
+from figurefootnote.providers.base import CallBudget, ProviderError, add_usage, strip_nul
+from figurefootnote.providers.openai_chat import OpenAIChat
+
+__all__ = ["CallBudget", "DescriberError", "strip_nul"]  # re-exported for stage-2 callers
 
 PROMPT_VERSION = "describe-v1"
 
@@ -166,6 +173,20 @@ class FigureContext:
             )
         return "\n".join(parts)
 
+    def fingerprinted(self) -> dict:
+        """The part of the context that keys the description cache. The page number is
+        left out, so the same figure on another page or in another document reuses its
+        description."""
+        return {"caption": self.caption, "heading": self.heading, "printed_text": self.printed_text}
+
+    def fingerprint(self) -> str:
+        canon = json.dumps(self.fingerprinted(), sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+    def as_record(self) -> dict:
+        """What was sent, page included (stored with the result for audit)."""
+        return {"page_no": self.page_no, **self.fingerprinted()}
+
 
 @dataclass
 class DescribeResult:
@@ -176,34 +197,9 @@ class DescribeResult:
     cost_estimate: float | None = None
 
 
-class DescriberError(Exception):
-    def __init__(self, kind: str, message: str, attempts: int = 0, usage: dict | None = None):
-        super().__init__(message)
-        # kind: invalid_output | transport | capability | budget
-        self.kind, self.attempts, self.usage = kind, attempts, usage or {}
-
-
-class CallBudget:
-    """Thread-safe cap on model calls (and optionally estimated cost) for one run."""
-
-    def __init__(self, max_calls: int, max_cost: float | None = None) -> None:
-        self.max_calls, self.max_cost = max_calls, max_cost
-        self.calls, self.cost = 0, 0.0
-        self._lock = threading.Lock()
-
-    def try_acquire(self) -> bool:
-        with self._lock:
-            if self.calls >= self.max_calls:
-                return False
-            if self.max_cost is not None and self.cost >= self.max_cost:
-                return False
-            self.calls += 1
-            return True
-
-    def add_cost(self, cost: float | None) -> None:
-        if cost:
-            with self._lock:
-                self.cost += cost
+# The error type and call budget are shared with the answerer (providers/base.py);
+# DescriberError keeps the stage-2 name.
+DescriberError = ProviderError
 
 
 class VisionDescriber(Protocol):
@@ -217,18 +213,6 @@ class VisionDescriber(Protocol):
     def describe(
         self, png: bytes, context: FigureContext, budget: CallBudget
     ) -> DescribeResult: ...
-
-
-def strip_nul(obj):
-    """Remove NUL characters, which Postgres text and jsonb reject. Models do emit them:
-    one NACA chart description contained "\\u0000" and, unhandled, failed the build."""
-    if isinstance(obj, str):
-        return obj.replace("\x00", "")
-    if isinstance(obj, list):
-        return [strip_nul(v) for v in obj]
-    if isinstance(obj, dict):
-        return {strip_nul(k): strip_nul(v) for k, v in obj.items()}
-    return obj
 
 
 def validate_output(raw: str | dict) -> dict:
@@ -313,19 +297,15 @@ class OpenAIDescriber:
     ) -> None:
         self.model, self.model_revision = model, model_revision
         self.reasoning_effort = reasoning_effort
-        self.prices = (price_input_per_mtok, price_output_per_mtok)
-        self.max_transport_attempts = max_transport_attempts
-        self._url = base_url.rstrip("/") + "/chat/completions"
-        self._headers = {"Authorization": f"Bearer {api_key}"}
-        self._client = client or httpx.Client(timeout=timeout_s)
-
-    def _cost(self, usage: dict) -> float | None:
-        pin, pout = self.prices
-        if pin is None or pout is None:
-            return None
-        return (
-            usage.get("prompt_tokens", 0) * pin + usage.get("completion_tokens", 0) * pout
-        ) / 1e6
+        self.chat = OpenAIChat(
+            api_key,
+            timeout_s=timeout_s,
+            price_input_per_mtok=price_input_per_mtok,
+            price_output_per_mtok=price_output_per_mtok,
+            base_url=base_url,
+            client=client,
+            max_transport_attempts=max_transport_attempts,
+        )
 
     def _body(self, png: bytes, context: FigureContext) -> dict:
         image = "data:image/png;base64," + base64.b64encode(png).decode()
@@ -355,36 +335,6 @@ class OpenAIDescriber:
             body["reasoning_effort"] = self.reasoning_effort
         return body
 
-    def _post(self, body: dict, budget: CallBudget, attempts: list[int]) -> dict:
-        """One logical request with transport retries (429/5xx/network), each budgeted."""
-        delay = 1.0
-        for n in range(self.max_transport_attempts):
-            if not budget.try_acquire():
-                raise DescriberError("budget", "call budget exhausted", attempts[0])
-            attempts[0] += 1
-            try:
-                r = self._client.post(self._url, json=body, headers=self._headers)
-            except httpx.HTTPError as e:
-                err = f"{type(e).__name__}"
-            else:
-                if r.status_code == 200:
-                    return r.json()
-                msg = r.text[:300]
-                if r.status_code == 400 and "image" in msg.lower():
-                    raise DescriberError(
-                        "capability", f"model rejected image input: {msg}", attempts[0]
-                    )
-                if r.status_code not in (408, 409, 429) and r.status_code < 500:
-                    raise DescriberError("transport", f"HTTP {r.status_code}: {msg}", attempts[0])
-                err = f"HTTP {r.status_code}"
-                retry_after = r.headers.get("retry-after")
-                if retry_after and retry_after.replace(".", "", 1).isdigit():
-                    delay = min(float(retry_after), 20.0)
-            if n + 1 < self.max_transport_attempts:
-                time.sleep(delay)
-                delay = min(delay * 2, 20.0)
-        raise DescriberError("transport", f"gave up after retries ({err})", attempts[0])
-
     def describe(self, png: bytes, context: FigureContext, budget: CallBudget) -> DescribeResult:
         body = self._body(png, context)
         attempts = [0]
@@ -393,33 +343,29 @@ class OpenAIDescriber:
         last_err = ""
         for _ in range(2):  # first try + one retry on invalid output
             try:
-                data = self._post(body, budget, attempts)
+                reply = self.chat.complete(body, budget, attempts)
             except DescriberError as e:  # keep what earlier, paid attempts consumed
-                budget.add_cost(self._cost(usage_total))
+                budget.add_cost(self.chat.cost(usage_total))
                 detail = f"{e} after {attempts[0]} call(s)" if attempts[0] else str(e)
                 if last_err:
                     detail += f"; previous answer invalid: {last_err[:200]}"
                 raise DescriberError(e.kind, detail, attempts[0], usage_total) from None
-            for k, v in (data.get("usage") or {}).items():
-                if isinstance(v, int):
-                    usage_total[k] = usage_total.get(k, 0) + v
-            choice = (data.get("choices") or [{}])[0]
-            msg = choice.get("message") or {}
-            if msg.get("refusal"):
-                last_err = f"refusal: {msg['refusal'][:200]}"
+            add_usage(usage_total, reply.usage)
+            if reply.refusal:
+                last_err = f"refusal: {reply.refusal[:200]}"
                 continue
             try:
-                out = validate_output(msg.get("content") or "")
+                out = validate_output(reply.content)
             except ValueError as e:
-                last_err = f"{e} (finish_reason={choice.get('finish_reason')})"
+                last_err = f"{e} (finish_reason={reply.finish_reason})"
                 continue
-            usage_total["model_reported"] = data.get("model")  # exact snapshot served
-            cost = self._cost(usage_total)
+            usage_total["model_reported"] = reply.model_reported  # exact snapshot served
+            cost = self.chat.cost(usage_total)
             budget.add_cost(cost)
             return DescribeResult(
                 out, usage_total, int((time.monotonic() - t0) * 1000), attempts[0], cost
             )
-        budget.add_cost(self._cost(usage_total))
+        budget.add_cost(self.chat.cost(usage_total))
         raise DescriberError("invalid_output", last_err[:500], attempts[0], usage_total)
 
 
@@ -431,9 +377,8 @@ def describer_from_settings(settings, client: httpx.Client | None = None) -> Vis
         raise ValueError(f"FF_VLM_PROVIDER={settings.vlm_provider} is not implemented in stage 2")
     if not settings.vlm_model:
         raise ValueError("FF_VLM_PROVIDER=openai needs FF_VLM_MODEL")
-    key = settings.openai_api_key
     return OpenAIDescriber(
-        key.get_secret_value() if key else "",
+        policy.api_key(settings, "openai"),  # '' in local-only mode: blocked before any call
         settings.vlm_model,
         model_revision=settings.vlm_model_revision,
         timeout_s=settings.vlm_timeout_s,
