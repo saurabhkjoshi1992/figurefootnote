@@ -1,12 +1,34 @@
 {% extends "base.html" %}
+{% block head %}{% if docs|selectattr("latest_status", "equalto", "staging")|list and not jobs.active %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
 {% block body %}
 <h1>Library</h1>
+{% if deleted %}<div class="notice">Deleted <b>{{ deleted }}</b>.</div>{% endif %}
+
+{% if allow_changes %}
+<form class="upload" id="upload" onsubmit="return false">
+  <b>Add a PDF</b>
+  <input type="file" name="file" accept="application/pdf,.pdf" required>
+  <input type="text" name="key" placeholder="key (optional, e.g. my-report)" pattern="[a-z0-9][a-z0-9._\-]{0,127}" title="lowercase letters, digits, '.', '_' or '-'">
+  <input type="text" name="title" placeholder="title (optional)">
+  <label class="small" title="Figures are described by the configured vision model (paid calls, capped per run)"><input type="checkbox" name="describe" checked> describe figures</label>
+  <button type="submit">Upload</button>
+  <progress hidden value="0" max="1"></progress>
+  <span class="msg small"></span>
+  <span class="small muted" style="flex-basis:100%">Up to {{ upload_max_mb }} MB. The file is queued and ingested by <code>figurefootnote worker</code>: about 1 min per 15 born-digital pages, up to ~15 min per 70 scanned pages on a CPU-only host.</span>
+</form>
+{% endif %}
+
+{% include "_jobs.html" %}
+
 {% if not docs %}
-<p class="muted">No documents yet. Run <code>figurefootnote ingest PATH_OR_URL</code>.</p>
+<p class="muted">No documents yet.{% if allow_changes %} Upload one above, or add one from a terminal:{% else %} Add one from a terminal:{% endif %}
+  <code>uv run figurefootnote ingest path/to/file.pdf --document-key my-doc</code>
+  (see <code>docs/USER_GUIDE.md</code>).</p>
 {% else %}
+<h2>Documents</h2>
 <table class="grid">
   <thead><tr>
-    <th>Document</th><th>Pages</th><th>Page status</th><th>Active build</th>
+    <th>Document</th><th></th><th>Pages</th><th>Page status</th><th>Active build</th>
     <th>Version (sha256)</th><th>Parser / OCR</th><th>Builds</th>
   </tr></thead>
   <tbody>
@@ -14,9 +36,10 @@
   <tr>
     <td>{% if d.build_id %}<a href="/documents/{{ d.key }}/pages/1">{{ d.key }}</a>{% else %}{{ d.key }}{% endif %}
         {% if d.title %}<div class="muted small">{{ d.title }}</div>{% endif %}</td>
+    <td class="small nowrap">{% if d.build_id %}<a href="/ask?document={{ d.key }}">ask</a> · <a href="/search?document={{ d.key }}">search</a> · <a href="/documents/{{ d.key }}/pages/1">pages</a>{% endif %}{% if allow_changes %}{% if d.build_id %} · {% endif %}<a class="danger" href="/documents/{{ d.key }}/delete">delete</a>{% endif %}</td>
     <td>{{ d.page_count or "–" }}</td>
     <td>{% for s, n in (d.page_status or {}).items() %}<span class="badge st-{{ s }}">{{ s }} {{ n }}</span> {% endfor %}</td>
-    <td>{% if d.build_id %}<code class="small">{{ d.build_id|string|truncate(13, true, "…") }}</code>{% else %}<span class="badge st-parser_failed">none</span>{% endif %}</td>
+    <td>{% if d.build_id %}<code class="small">{{ d.build_id|string|truncate(13, true, "…") }}</code>{% elif d.latest_status == "staging" %}<span class="badge st-staging">ingesting…</span>{% elif d.latest_status in ("failed", "abandoned") %}<span class="badge st-failed" title="see: figurefootnote builds list --document {{ d.key }}">{{ d.latest_status }}</span>{% else %}<span class="badge">none</span>{% endif %}</td>
     <td><code class="small">{{ (d.sha256 or "")[:12] }}</code></td>
     <td class="small">{{ d.parser_version or "" }}<br>{{ d.ocr_engine or "" }}</td>
     <td>{{ d.build_count }}</td>
@@ -25,4 +48,66 @@
   </tbody>
 </table>
 {% endif %}
+
+<script>
+(function () {
+  // Jobs panel: re-fetched every 2 s while a job is queued or running; when the last one
+  // finishes the page reloads so the documents table shows the new document.
+  let wasActive = document.getElementById("jobs-panel").dataset.active === "true";
+  async function refresh() {
+    const r = await fetch("/library/jobs");
+    if (!r.ok) return;
+    const holder = document.createElement("div");
+    holder.innerHTML = await r.text();
+    const panel = holder.firstElementChild;
+    document.getElementById("jobs-panel").replaceWith(panel);
+    const active = panel.dataset.active === "true";
+    if (wasActive && !active) location.reload();
+    wasActive = active;
+  }
+  setInterval(() => { if (wasActive) refresh(); }, 2000);
+
+  document.addEventListener("click", async (ev) => {
+    const b = ev.target.closest("button[data-job]");
+    if (!b) return;
+    b.disabled = true;
+    const r = await fetch(`/api/jobs/${b.dataset.job}/${b.dataset.action}`, {method: "POST"});
+    if (!r.ok) alert((await r.json()).detail || r.statusText);
+    wasActive = true;  // one refresh even if nothing is active any more
+    refresh();
+  });
+
+  // Upload: the file is the raw request body (PUT), so upload progress is real.
+  const form = document.getElementById("upload");
+  if (!form) return;
+  form.addEventListener("submit", () => {
+    const file = form.file.files[0];
+    if (!file) return;
+    const bar = form.querySelector("progress"), msg = form.querySelector(".msg");
+    const btn = form.querySelector("button");
+    const q = new URLSearchParams({filename: file.name, describe: form.describe.checked ? "1" : "0"});
+    if (form.key.value.trim()) q.set("key", form.key.value.trim());
+    if (form.title.value.trim()) q.set("title", form.title.value.trim());
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", "/api/uploads?" + q);
+    xhr.setRequestHeader("Content-Type", "application/pdf");
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) { bar.max = e.total; bar.value = e.loaded; } };
+    xhr.onload = () => {
+      btn.disabled = false; bar.hidden = true;
+      if (xhr.status === 202) {
+        msg.textContent = `${file.name} queued.`;
+        form.reset(); form.describe.checked = true;
+        wasActive = true; refresh();
+      } else {
+        let detail = xhr.statusText;
+        try { detail = JSON.parse(xhr.responseText).detail || detail; } catch (e) {}
+        msg.textContent = `Not uploaded: ${detail}`;
+      }
+    };
+    xhr.onerror = () => { btn.disabled = false; bar.hidden = true; msg.textContent = "Upload failed (network error)."; };
+    btn.disabled = true; bar.hidden = false; bar.value = 0; msg.textContent = "Uploading…";
+    xhr.send(file);
+  });
+})();
+</script>
 {% endblock %}

@@ -286,3 +286,19 @@ def test_long_caption_is_capped_so_groups_stay_within_budget():
     reps = table_reps(table_el(rows), [cap], [], TOK, budget=300)
     assert all(TOK.count(r.text) <= 300 for r in reps)
     assert reps[0].element_ids[1] == uid(501)  # the caption is still covered
+
+
+# -- stage 5: index self-retrieval outcome (found while ingesting NACA TN 708) ----------------
+
+
+def test_self_retrieval_outcome_sibling_ties_and_real_misses():
+    from figurefootnote.index.builder import NEAR_TIE, self_retrieval_outcome
+
+    top = [{"id": 2, "d": 0.10}, {"id": 3, "d": 0.11}, {"id": 4, "d": 0.12}]
+    assert self_retrieval_outcome(3, 0.11, top, {}) == "hit"
+    assert self_retrieval_outcome(9, 0.12 + NEAR_TIE / 2, top, {}) == "near_tie"
+    table = {9: ["T"], 2: ["T"], 3: ["T", "cap"], 4: ["T"]}  # row groups of one table
+    assert self_retrieval_outcome(9, 0.30, top, table) == "sibling_tie"
+    mixed = {9: ["T"], 2: ["T"], 3: ["other"], 4: ["T"]}  # an unrelated chunk ranks above
+    assert self_retrieval_outcome(9, 0.30, top, mixed) == "miss"
+    assert self_retrieval_outcome(9, 0.30, top, {9: [], 2: ["T"]}) == "miss"  # no evidence

@@ -1,4 +1,5 @@
 """Answer providers: a deterministic fake (tests) and OpenAI (stage 3's hosted provider).
+The OpenAI adapter registers itself in `providers.registry`.
 
 answer_provider_from_settings(settings) -> AnswerProvider | None
 """
@@ -20,7 +21,7 @@ from figurefootnote.answer.contract import (
     Repair,
     parse_output,
 )
-from figurefootnote.providers import policy
+from figurefootnote.providers import policy, registry
 from figurefootnote.providers.base import CallBudget, ProviderError
 from figurefootnote.providers.openai_chat import OpenAIChat
 
@@ -59,6 +60,8 @@ class FakeAnswerProvider:
     def answer(
         self, req: AnswerRequest, budget: CallBudget, repair: Repair | None = None
     ) -> ProviderResult:
+        if budget.expired():
+            raise ProviderError("deadline", "request deadline reached")
         if not budget.try_acquire():
             raise ProviderError("budget", "call budget exhausted")
         self.calls += 1
@@ -231,16 +234,7 @@ class OpenAIAnswerProvider:
         )
 
 
-def answer_provider_from_settings(settings, client: httpx.Client | None = None):
-    """The configured answer provider, or None when FF_ANSWER_PROVIDER is not set."""
-    if settings.answer_provider is None:
-        return None
-    if settings.answer_provider != "openai":
-        raise ValueError(
-            f"FF_ANSWER_PROVIDER={settings.answer_provider} is not implemented in stage 3"
-        )
-    if not settings.answer_model:
-        raise ValueError("FF_ANSWER_PROVIDER=openai needs FF_ANSWER_MODEL")
+def _openai_answerer(settings, client: httpx.Client | None = None) -> OpenAIAnswerProvider:
     return OpenAIAnswerProvider(
         policy.api_key(settings, "openai"),  # '' in local-only mode: blocked before any call
         settings.answer_model,
@@ -251,3 +245,12 @@ def answer_provider_from_settings(settings, client: httpx.Client | None = None):
         price_output_per_mtok=settings.answer_price_output_per_mtok,
         client=client,
     )
+
+
+registry.register(registry.profile("openai"), answerer=_openai_answerer)
+
+
+def answer_provider_from_settings(settings, client: httpx.Client | None = None):
+    """The configured answer provider, or None when FF_ANSWER_PROVIDER is not set.
+    Backends come from `providers.registry`."""
+    return registry.build_answerer(settings, client)

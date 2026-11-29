@@ -242,7 +242,7 @@ def test_openai_answer_request_shape_with_images_and_success():
 def test_openai_retries_count_against_the_budget_and_budget_mid_call(monkeypatch):
     import httpx
 
-    monkeypatch.setattr("figurefootnote.providers.openai_chat.time.sleep", lambda s: None)
+    monkeypatch.setattr("figurefootnote.providers.http_json.time.sleep", lambda s: None)
     calls = []
 
     def handler(request):
@@ -437,3 +437,75 @@ def test_openai_non_json_200_is_a_transport_error():
         _openai(lambda r: httpx.Response(200, text="<html>proxy</html>")).answer(
             AnswerRequest("q", EVIDENCE), CallBudget(1))  # fmt: skip
     assert e.value.kind == "transport" and "non-JSON" in str(e.value)
+
+
+# -- stage 5: validate-v3 (elided quotes) and the content-only evidence key -----------------
+
+
+def test_elided_quotes_are_checked_fragment_by_fragment():
+    from figurefootnote.answer.validate import VALIDATOR_VERSION, quote_status
+
+    assert VALIDATOR_VERSION == "validate-v4"
+    meaning = normalise("The model was accurate on the test set.")
+    assert quote_status("the model was ... not ... accurate", meaning, "") == "unverified"
+    t = normalise("We linearly project the queries, keys and values h times. Then we perform "
+                  "the attention function in parallel.")  # fmt: skip
+    assert quote_status("linearly project the queries … perform the attention function", t, "") == (
+        "verified"
+    )
+    assert quote_status("linearly project the queries ... perform the attention function", t,
+                        "") == "verified"  # fmt: skip
+    assert quote_status("linearly project the queries … an invented continuation", t, "") == (
+        "unverified"
+    )
+    assert quote_status("a … the … of", t, "") == "too_short"
+    assert quote_status("project the queries … North Q4 = 110", t, normalise("North Q4 = 110")) == (
+        "verified_derived"
+    )
+
+
+def test_the_evidence_key_ignores_database_ids():
+    from figurefootnote.answer.package import CONTENT_KEYS, content_view
+
+    rec = [{"id": "E1", "kind": "table", "document_key": "r", "page_no": 1, "bbox": [1, 2, 3, 4],
+            "text_sha256": "t", "build_id": "b1", "index_version_id": "i1", "document_id": "d1",
+            "element_ids": ["e1"], "region_url": "/x?build=b1", "image_artifact_id": "a1",
+            "image_sha256": "s"}]  # fmt: skip
+    other = [
+        dict(
+            rec[0],
+            build_id="b2",
+            index_version_id="i2",
+            document_id="d2",
+            element_ids=["e2"],
+            region_url="/x?build=b2",
+            image_artifact_id="a2",
+        )
+    ]
+    assert content_view(rec) == content_view(other)
+    assert not {"build_id", "element_ids", "image_artifact_id"} & set(CONTENT_KEYS)
+    assert content_view(rec) != content_view([dict(rec[0], image_sha256="other")])
+
+
+def test_scientific_notation_and_false_premise_scoring():
+    from figurefootnote.answer.evaluation import aggregate, fact_present, score
+
+    for good in ("weight decay 0.0001", "1e-4", "1 × 10^-4", "1x10^-4", "10⁻⁴", "10^-4"):
+        assert fact_present(good, "0.0001"), good
+    for bad in ("0.001 over 104 epochs", "the rate 1.04", "weight decay 1e4"):
+        assert not fact_present(bad, "0.0001"), bad
+
+    def ans(status, text):
+        return {"id": "a", "status": status, "answer_text": text, "attempts": 1, "latency_ms": 1,
+                "usage": {}, "evidence": [], "citations": [], "validation": {}}  # fmt: skip
+
+    fp = {"id": "h", "question": "?", "gold": [], "key_facts": ["CIFAR"], "answerable": False,
+          "false_premise": True}  # fmt: skip
+    plain = {"id": "u", "question": "?", "gold": [], "key_facts": [], "answerable": False}
+    rows = [score(fp, ans("insufficient_evidence", "")),
+            score(fp, ans("answered", "The 1202-layer net was only trained on CIFAR-10 [E1].")),
+            score(fp, ans("answered", "It reaches 3.1% top-5 error [E1].")),
+            score(plain, ans("insufficient_evidence", ""))]  # fmt: skip
+    m = aggregate(rows)
+    assert m["false_premise_handled"] == {"n": 3, "k": 2, "rate": 0.6667}
+    assert m["abstention_unanswerable"] == {"n": 1, "k": 1, "rate": 1.0}  # premise ones apart

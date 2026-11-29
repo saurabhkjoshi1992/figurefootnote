@@ -8,3 +8,6 @@ data/
 tests/fixtures/generated/
 
 eval/runs/
+
+# database and object-store backups (scripts/backup.sh)
+backups/

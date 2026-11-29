@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}delete {{ key }} · figurefootnote{% endblock %}
+{% block body %}
+<h1>Delete <code>{{ key }}</code>?</h1>
+<p>This removes, permanently:</p>
+<ul>
+  <li>{{ plan.versions }} version(s) of the PDF and {{ plan.builds }} build(s), with their pages, figures, renders and search index;</li>
+  <li>{{ plan.answers }} stored answer(s) that quote this document;</li>
+  <li>{{ plan.cached_results }} cached figure description(s) used only by this document (unless you keep them below).</li>
+</ul>
+{% if blocker %}<div class="detail warn">Cannot delete now: {{ blocker }}. Try again when it has finished.</div>
+{% elif error %}<div class="detail warn">{{ error }}</div>{% endif %}
+{% if allow_changes %}
+<form method="post" action="/documents/{{ key }}/delete">
+  <p><label>Type <b>{{ key }}</b> to confirm: <input type="text" name="confirm" autocomplete="off" required></label></p>
+  <p><label class="small"><input type="checkbox" name="keep_cache" value="1"> keep cached figure descriptions (re-adding the same PDF later then costs no model calls)</label></p>
+  <button class="danger"{% if blocker %} disabled{% endif %}>Delete permanently</button>
+  <a href="/">cancel</a>
+</form>
+{% else %}
+<p class="muted">Changes from the web UI are off (FF_UI_ALLOW_CHANGES=false). From a terminal:
+<code>uv run figurefootnote documents delete {{ key }} --yes</code></p>
+{% endif %}
+{% endblock %}

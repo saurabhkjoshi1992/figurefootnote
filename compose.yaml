@@ -1,16 +1,18 @@
-# Minimal stage-1 stack. Ports bind to localhost only.
+# Ports bind to localhost only. Third-party images are pinned by digest (stage 5).
+# App containers run with HF_HUB_OFFLINE=1 after the one-shot `models` service has
+# fetched every pinned model into the `models` volume.
 # Postgres + pgvector: metadata, active-build pointers (later FTS + vectors).
 # SeaweedFS: S3-compatible object store for PDFs, renders, crops, parser output.
 name: figurefootnote
 
 services:
   postgres:
-    image: pgvector/pgvector:0.8.7-pg17-bookworm
+    image: pgvector/pgvector:0.8.7-pg17-bookworm@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
     environment:
       POSTGRES_USER: ff
       POSTGRES_PASSWORD: ff
       POSTGRES_DB: figurefootnote
-    ports: ["127.0.0.1:5432:5432"]
+    ports: ["127.0.0.1:${FF_PG_PORT:-5432}:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "ff", "-d", "figurefootnote"]
@@ -19,13 +21,13 @@ services:
       retries: 30
 
   seaweedfs:
-    image: chrislusf/seaweedfs:4.55
+    image: chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
     # One container running master + volume + filer + S3 gateway.
     command: >
       server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0
       -master.volumeSizeLimitMB=1024
       -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
-    ports: ["127.0.0.1:8333:8333"]
+    ports: ["127.0.0.1:${FF_S3_PORT:-8333}:8333"]
     volumes:
       - seaweed:/data
       - ./deploy/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
@@ -51,8 +53,21 @@ services:
       FF_S3_SECRET_KEY: ff-dev-secret
       FF_S3_BUCKET: figurefootnote
       HF_HOME: /models/hf
+      HF_HUB_OFFLINE: "1"  # models come only from the volume; `models` fetches them
     depends_on:
       postgres: {condition: service_healthy}
+    restart: "no"
+
+  # One-shot: fetch every pinned model (by commit) into the models volume, then verify.
+  models:
+    profiles: ["app"]
+    image: figurefootnote:dev
+    command: ["figurefootnote", "models", "fetch"]
+    environment:
+      HF_HOME: /models/hf
+      HF_HUB_OFFLINE: "0"
+    volumes:
+      - models:/models
     restart: "no"
 
   api:
@@ -63,7 +78,7 @@ services:
       - path: .env
         required: false
     environment: *app-env  # takes precedence over values from .env
-    ports: ["127.0.0.1:8000:8000"]
+    ports: ["127.0.0.1:${FF_API_PORT:-8000}:8000"]
     volumes:
       - models:/models
       - ./data:/app/data:ro
@@ -71,6 +86,31 @@ services:
       postgres: {condition: service_healthy}
       seaweedfs: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}
+      models: {condition: service_completed_successfully}
+    healthcheck:  # readiness: database, migrations, object store, indexes, models
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=5)"]
+      interval: 10s
+      timeout: 6s
+      retries: 30
+      start_period: 20s
+
+  worker:  # ingests PDFs uploaded in the browser (Docling: several GB of RAM, all cores)
+    profiles: ["app"]
+    image: figurefootnote:dev
+    command: ["figurefootnote", "-v", "worker"]  # -v: "waiting for jobs" and per-job lines in `compose logs`
+    env_file:
+      - path: .env
+        required: false
+    environment: *app-env
+    volumes:
+      - models:/models
+    stop_grace_period: 15s  # SIGTERM marks a running job 'interrupted' (retry it later)
+    depends_on:
+      postgres: {condition: service_healthy}
+      seaweedfs: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+      models: {condition: service_completed_successfully}
+    restart: unless-stopped
 
 volumes:
   pgdata:

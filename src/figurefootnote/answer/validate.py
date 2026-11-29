@@ -20,7 +20,8 @@ The answer prose (what users read) is checked sentence by sentence as well:
     items; a sentence of 4+ words without any marker                (warning)
   - a marker in the prose that no claim cites                       (warning)
 Quotes shorter than 8 characters and 2 words ("the", "1") prove nothing and count as
-unverified ("too_short"). Digit-hyphen-digit ("1990-1995") is read as a range, not as a
+unverified ("too_short"). An elided quote ("a … b") is checked fragment by fragment,
+every fragment included (validate-v4). Digit-hyphen-digit ("1990-1995") is read as a range, not as a
 negative number.
 
 Status: hard errors → "citation_failed" (after the one repair); otherwise "answered",
@@ -35,12 +36,13 @@ import unicodedata
 from figurefootnote.answer.contract import EvidenceItem
 from figurefootnote.enrich.provenance import numbers_in
 
-VALIDATOR_VERSION = "validate-v2"
+VALIDATOR_VERSION = "validate-v4"
 MARKER = re.compile(r"\[(E\d+)\]")
 MARKER_LOOSE = re.compile(r"\[[^\[\]]*?E\s*\d+[^\[\]]*\]")
 _RANGE = re.compile(r"(?<=\d)[-\u2010-\u2015\u2212](?=\d)")
 _SENTENCE_END = re.compile(r"(?<=[.!?\]])\s+(?=[A-Z0-9(\"'\u201c])")
 MIN_QUOTE_CHARS, MIN_QUOTE_WORDS = 8, 2
+_ELISION = re.compile(r"\s*(?:\u2026|\.\.\.|\[\s*\.\.\.\s*\])\s*")
 MARKER_GROUP = re.compile(r"\[\s*E\s*\d+\s*(?:[,;]\s*E\s*\d+\s*)*\]")
 _LOOSE_IDS = re.compile(r"E\d+")
 _DASHES = dict.fromkeys(map(ord, "‐‑‒–—―−﹘﹣－"), "-")
@@ -51,6 +53,28 @@ def normalise(text: str) -> str:
     t = unicodedata.normalize("NFKC", text or "").translate(_DASHES).translate(_QUOTES)
     t = t.replace("­", "")  # soft hyphen
     return " ".join(t.lower().split())
+
+
+def _short(nq: str) -> bool:
+    return len(nq) < MIN_QUOTE_CHARS and len(nq.split()) < MIN_QUOTE_WORDS
+
+
+def quote_status(quote: str, text_norm: str, derived_norm: str) -> str:
+    """verified | verified_derived | unverified | too_short.
+
+    An elided quote ("a … b", "a ... b") is checked fragment by fragment: every non-empty
+    fragment must be in the evidence text (or, for verified_derived, in the text or the
+    derived note), short ones included, so "the model was … not … accurate" cannot pass
+    by dropping "not" (validate-v4). A quote whose fragments are all too short to prove
+    anything is too_short."""
+    fragments = [f for f in (normalise(x) for x in _ELISION.split(quote or "")) if f]
+    if not fragments or all(_short(f) for f in fragments):
+        return "too_short"
+    if all(f in text_norm for f in fragments):
+        return "verified"
+    if all(f in text_norm or f in derived_norm for f in fragments):
+        return "verified_derived"
+    return "unverified"
 
 
 def markers_in(text: str) -> list[str]:
@@ -155,15 +179,7 @@ def validate(output: dict, evidence: list[EvidenceItem]) -> dict:
                 statuses = []
                 for quote in qs:
                     counts["quotes"] += 1
-                    nq = normalise(quote)
-                    if len(nq) < MIN_QUOTE_CHARS and len(nq.split()) < MIN_QUOTE_WORDS:
-                        statuses.append("too_short")
-                    elif nq in text_norm[c]:
-                        statuses.append("verified")
-                    elif nq and nq in derived_norm[c]:
-                        statuses.append("verified_derived")
-                    else:
-                        statuses.append("unverified")
+                    statuses.append(quote_status(quote, text_norm[c], derived_norm[c]))
                 counts["quotes_verified"] += sum(
                     s in ("verified", "verified_derived") for s in statuses
                 )

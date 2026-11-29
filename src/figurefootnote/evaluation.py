@@ -25,7 +25,7 @@ import json
 import math
 import platform
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -170,6 +170,7 @@ def run(
         "dataset_sha256": digest,
         "questions": len(items),
         "skipped_unanswerable": skipped,
+        "splits": dict(sorted(Counter(q.get("split", "dev") for q in items).items())),
         "reviewed_questions": sum(1 for q in items if q.get("reviewed")),
         "no_visual": no_visual,
         "modes": {},

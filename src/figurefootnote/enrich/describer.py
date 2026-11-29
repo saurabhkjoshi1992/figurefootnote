@@ -26,7 +26,7 @@ from typing import Literal, Protocol
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from figurefootnote.providers import policy
+from figurefootnote.providers import policy, registry
 from figurefootnote.providers.base import CallBudget, ProviderError, add_usage, strip_nul
 from figurefootnote.providers.openai_chat import OpenAIChat
 
@@ -369,14 +369,7 @@ class OpenAIDescriber:
         raise DescriberError("invalid_output", last_err[:500], attempts[0], usage_total)
 
 
-def describer_from_settings(settings, client: httpx.Client | None = None) -> VisionDescriber | None:
-    """The configured describer, or None when no provider is set."""
-    if settings.vlm_provider is None:
-        return None
-    if settings.vlm_provider != "openai":
-        raise ValueError(f"FF_VLM_PROVIDER={settings.vlm_provider} is not implemented in stage 2")
-    if not settings.vlm_model:
-        raise ValueError("FF_VLM_PROVIDER=openai needs FF_VLM_MODEL")
+def _openai_describer(settings, client: httpx.Client | None = None) -> OpenAIDescriber:
     return OpenAIDescriber(
         policy.api_key(settings, "openai"),  # '' in local-only mode: blocked before any call
         settings.vlm_model,
@@ -387,3 +380,12 @@ def describer_from_settings(settings, client: httpx.Client | None = None) -> Vis
         price_output_per_mtok=settings.vlm_price_output_per_mtok,
         client=client,
     )
+
+
+registry.register(registry.profile("openai"), describer=_openai_describer)
+
+
+def describer_from_settings(settings, client: httpx.Client | None = None) -> VisionDescriber | None:
+    """The configured describer, or None when no provider is set. Backends come from
+    `providers.registry`."""
+    return registry.build_describer(settings, client)

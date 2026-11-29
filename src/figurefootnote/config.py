@@ -22,6 +22,10 @@ LAYOUT_HERON_COMMIT = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
 # classifier at revision "main", so like the layout model it needs an explicit commit.
 FIGURE_CLASSIFIER_COMMIT = "f859dfbff5c9916cd996942d4b0db7fa25808220"
 BGE_BASE_COMMIT = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+# Docling requests its table model by tag; this is the commit the tag resolved to when the
+# pipeline was built and measured. `figurefootnote models verify` fails if the tag moves.
+TABLE_MODEL_REF = "v2.3.0"
+TABLE_MODEL_COMMIT = "fc0f2d45e2218ea24bce5045f58a389aed16dc23"
 
 
 class Settings(BaseSettings):
@@ -71,6 +75,9 @@ class Settings(BaseSettings):
     vlm_model: str | None = None
     answer_provider: Provider | None = None  # stage 3: cited answers
     answer_model: str | None = None
+    # 0.2.0: models the /ask page may pick from, "provider:model,provider:model". The
+    # FF_ANSWER_PROVIDER:FF_ANSWER_MODEL pair is always first and the default.
+    answer_models: str = ""
     vllm_base_url: str = "http://127.0.0.1:8001/v1"  # stage 4
     ollama_base_url: str = "http://127.0.0.1:11434"  # stage 4
     local_only: bool = False  # True: never send document data to a hosted provider
@@ -116,12 +123,22 @@ class Settings(BaseSettings):
     answer_max_calls_per_run: int = 150  # HTTP attempts per CLI/eval run (retries count)
     answer_max_logical_calls: int = 2  # per question: the answer and one repair
     answer_max_attempts_per_call: int = 3  # HTTP attempts within one logical request
-    answer_max_concurrent: int = 2  # hosted answer calls in flight per API process
+    answer_max_concurrent: int = 2  # answer calls in flight per backend per API process
+    answer_max_waiting: int = 4  # API requests allowed to wait for a slot (beyond: 429)
+    answer_queue_timeout_s: float = 10.0  # longest wait for a slot (beyond: 429)
+    answer_deadline_s: float = 180.0  # API: wall time for one answer's provider calls
+    answer_max_calls_per_day: int | None = None  # API: provider calls per rolling 24 h
     answer_timeout_s: float = 120.0  # per HTTP attempt
     answer_max_question_chars: int = 2000
     answer_max_cost_per_run: float | None = None  # needs both prices below
     answer_price_input_per_mtok: float | None = None
     answer_price_output_per_mtok: float | None = None
+
+    # --- 0.2.0: changes from the web UI -----------------------------------------------
+    # Upload and delete in the browser. There is no login: keep the port on localhost
+    # (Compose binds 127.0.0.1) or set this to false on a shared host.
+    ui_allow_changes: bool = True
+    upload_max_mb: int = 100  # per uploaded PDF
 
     def key_for(self, provider: str) -> SecretStr | None:
         """API key for a hosted provider, or None if local-only mode or no key is set."""

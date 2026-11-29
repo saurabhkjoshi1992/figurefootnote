@@ -25,23 +25,29 @@ import psycopg
 
 from figurefootnote.answer import repository
 from figurefootnote.answer.contract import AnswerRequest, EvidenceItem, Repair
-from figurefootnote.answer.package import evidence_package
+from figurefootnote.answer.package import Limits, content_view, evidence_package, limits_for
 from figurefootnote.answer.validate import VALIDATOR_VERSION, validate
-from figurefootnote.providers import policy
+from figurefootnote.providers import policy, registry
 from figurefootnote.providers.base import CallBudget, ProviderError, add_usage
 from figurefootnote.storage import ObjectStore
 
 
-def answer_settings(settings, mode: str, images: bool) -> dict:
-    """Everything besides the evidence that changes what the model is asked."""
+class AnswerAborted(Exception):
+    """The caller went away before the provider call; nothing was called or stored."""
+
+
+def answer_settings(settings, mode: str, images: bool, limits: Limits | None = None) -> dict:
+    """Everything besides the evidence that changes what the model is asked. The packing
+    limits are the effective ones (settings tightened by the backend's profile)."""
+    lim = limits or limits_for(settings, images=images)
     return {
         "mode": mode,
         "top_k": settings.answer_top_k,
-        "images": images,
-        "image_max_px": settings.answer_image_max_px,
+        "images": lim.images,
+        "image_max_px": lim.image_max_px,
         "reasoning_effort": settings.answer_reasoning_effort or None,
-        "context_text_tokens": settings.context_text_tokens,
-        "context_images": settings.context_images,
+        "context_text_tokens": lim.text_tokens,
+        "context_images": lim.max_images,
         "max_logical_calls": settings.answer_max_logical_calls,
         "validator": VALIDATOR_VERSION,  # a validator change re-asks rather than re-uses
     }
@@ -95,20 +101,26 @@ def ask(
     images: bool = True,
     use_cache: bool = False,
     writer=None,
+    abort=None,
 ) -> dict:
     """`writer`: a callable returning a context manager that yields a writable connection
     (the API's write pool); it is used only to store the answer, so no write connection is
-    held during retrieval or the provider call. Default: `conn`."""
+    held during retrieval or the provider call. Default: `conn`.
+
+    `abort`: a callable checked once, right before the first provider call (the API passes
+    "the client disconnected"); if true, AnswerAborted is raised and nothing is stored."""
     t0 = time.monotonic()
     question = " ".join(question.replace("\x00", "").split())
     budget = budget or CallBudget(
         settings.answer_max_calls_per_run, settings.answer_max_cost_per_run
     )
+    profile = registry.profile_for(provider) if provider is not None else None
+    limits = limits_for(settings, profile, images=images)
     pkg = evidence_package(
         conn, store, embedder, settings, question, documents=documents,
-        collection=collection, mode=mode, images=images,
+        collection=collection, mode=mode, images=images, limits=limits,
     )  # fmt: skip
-    a_settings = answer_settings(settings, mode, images)
+    a_settings = answer_settings(settings, mode, images, limits)
     record = {
         "question": question,
         "question_norm_sha256": repository.question_sha256(question),
@@ -126,7 +138,9 @@ def ask(
             for s in pkg.scope
         },
         "evidence": pkg.record,
-        "evidence_sha256": repository.json_sha256(pkg.record),
+        # Content only (no database IDs), so a fresh install of the same library reuses
+        # cached eval answers.
+        "evidence_sha256": repository.json_sha256(content_view(pkg.record)),
         "provider": getattr(provider, "provider", "") or "",
         "model": getattr(provider, "model", "") or "",
         "prompt_version": getattr(provider, "prompt_version", "") or "",
@@ -136,6 +150,8 @@ def ask(
     }
     validation: dict = {"omitted": pkg.omitted, "retrieval_warnings": pkg.warnings,
                         "requests": []}  # fmt: skip
+    if limits.images_withheld:  # a text-only backend: nothing image-based was packed
+        validation["images_dropped"] = limits.images_withheld
     citations: list[dict] = []
 
     def finish(status: str, **kw) -> dict:
@@ -155,20 +171,24 @@ def ask(
         return finish("no_evidence", error="retrieval returned no evidence in scope")
     if provider is None:
         return finish("policy_blocked", error="no FF_ANSWER_PROVIDER configured")
-    why = policy.blocked(settings, provider)
-    if why:
-        return finish("policy_blocked", error=why)
+    # A cached eval answer needs no outbound call, so it is served before the policy check
+    # (as cached figure descriptions are): a reproduction without keys still evaluates.
     if use_cache:
         hit = repository.find_cached(conn, {k: record[k] for k in repository.CACHE_KEY})
         if hit:
             hit["cache_hit"] = True
             return hit
+    why = policy.blocked(settings, provider)
+    if why:
+        return finish("policy_blocked", error=why)
 
     items = pkg.items
     if not provider.supports_images and any(it.image for it in items):
         items = [replace(it, image=None) for it in items]
         validation["images_dropped"] = f"{provider.model} does not take images"
     req = AnswerRequest(question, items)
+    if abort is not None and abort():
+        raise AnswerAborted("the client went away before the provider call")
     usage: dict = {}
     costs: list[float] = []
     repair: Repair | None = None

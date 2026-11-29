@@ -1,6 +1,6 @@
 [project]
 name = "figurefootnote"
-version = "0.1.0"
+version = "0.2.0"
 description = "Multimodal PDF RAG: layout-aware ingestion with inspectable evidence"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

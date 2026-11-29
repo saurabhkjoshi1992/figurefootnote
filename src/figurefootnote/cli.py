@@ -14,8 +14,14 @@ figurefootnote answers show ANSWER_ID [--json]
 figurefootnote collections create KEY [--title T] | add KEY DOC... | remove KEY DOC... | list
 figurefootnote eval retrieval --dataset eval/dev.jsonl [--mode M ...] [--no-visual]
 figurefootnote eval answers --dataset eval/dev.jsonl [--limit N] [--kinds K,..] [--no-images]
+figurefootnote doctor [--need api|ingest|all] [--json]
+figurefootnote models fetch | verify
+figurefootnote cache export DIR | import DIR    # model-output caches (release artifacts)
+figurefootnote backup objects --out DIR | restore-objects --from DIR
+figurefootnote documents delete KEY [--yes] [--keep-cache]
 figurefootnote inspect DOCUMENT_KEY [--page N] [--build ID]
 figurefootnote serve [--host H] [--port P]
+figurefootnote worker [--once]                 # ingests PDFs uploaded in the browser
 """
 
 from __future__ import annotations
@@ -47,25 +53,36 @@ def cmd_migrate(args, settings) -> int:
 
 
 def cmd_ingest(args, settings) -> int:
-    # Imported lazily: Docling pulls in torch, which the other commands do not need.
-    from figurefootnote.index.service import BuildIndexer
+    from figurefootnote import progress
     from figurefootnote.ingest.fetch import FetchError
-    from figurefootnote.ingest.pipeline import Ingestor
-    from figurefootnote.parsing.docling_parser import DoclingParser
+    from figurefootnote.ingest.worker import build_ingestor
     from figurefootnote.pdf import PdfError
 
     store = _store(settings)
-    ingestor = Ingestor(
-        settings, store, DoclingParser(settings), BuildIndexer.from_settings(settings, store)
-    )
-    try:
-        result = ingestor.ingest(
-            args.source,
-            document_key=args.document_key,
-            title=args.title,
-            rebuild=args.rebuild,
-            allow_degraded=args.allow_degraded,
+    ingestor = build_ingestor(settings, store)  # Docling + torch: loaded lazily
+    if not args.quiet:
+        print(
+            f"ingesting {args.source}: parsing, OCR where needed, figure descriptions and"
+            " indexing. Roughly 1 min per 15 born-digital pages, up to ~15 min per 70 scanned"
+            " pages on a CPU-only host. Add -v before `ingest` for step-by-step logs.",
+            file=sys.stderr,
         )
+    seen: set[str] = set()
+
+    def show(phase: str, done: int | None, total: int | None) -> None:
+        if phase not in seen:  # one line per phase
+            seen.add(phase)
+            print(f"  {phase}" + (f" ({total})" if total else ""), file=sys.stderr)
+
+    try:
+        with progress.listening(show if not args.quiet else lambda *a: None):
+            result = ingestor.ingest(
+                args.source,
+                document_key=args.document_key,
+                title=args.title,
+                rebuild=args.rebuild,
+                allow_degraded=args.allow_degraded,
+            )
     except (FetchError, PdfError) as e:  # bad input; already recorded as 'rejected'
         print(json.dumps({"outcome": "rejected", "message": str(e)}, indent=2))
         return 2
@@ -88,6 +105,12 @@ def cmd_ingest(args, settings) -> int:
     )
     # 0: new_version, rebuilt, duplicate, ready   2: failed/rejected   3: stale_pipeline
     return {"failed": 2, "stale_pipeline": 3}.get(result.outcome, 0)
+
+
+def cmd_worker(args, settings) -> int:
+    from figurefootnote.ingest import worker
+
+    return worker.run(settings, _store(settings), once=args.once, poll_s=args.poll_s)
 
 
 def cmd_builds(args, settings) -> int:
@@ -452,6 +475,88 @@ def cmd_eval(args, settings) -> int:
     return 0
 
 
+def cmd_doctor(args, settings) -> int:
+    from figurefootnote import ops
+    from figurefootnote.answer.providers import answer_provider_from_settings
+
+    need = ("api", "ingest") if args.need == "all" else (args.need,)
+    try:
+        p = answer_provider_from_settings(settings)
+        backend = {"ok": True, "detail": f"{p.provider}/{p.model}" if p else "none"}
+    except ValueError as e:
+        backend = {"ok": False, "detail": str(e)}
+    try:
+        with db.connect(settings.database_url, read_only=True) as conn:
+            report = ops.readiness(conn, _store(settings), settings, need=need,
+                                   extra={"answer_backend": backend})  # fmt: skip
+    except Exception as e:
+        report = {"ready": False,
+                  "checks": {"database": {"ok": False, "detail": str(e)[:300]}}}  # fmt: skip
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        for name, c in report["checks"].items():
+            print(f"{'ok  ' if c['ok'] else 'FAIL'} {name:<15} {c['detail']}")
+        print("ready" if report["ready"] else "NOT READY")
+    return 0 if report["ready"] else 1
+
+
+def cmd_models(args, settings) -> int:
+    from figurefootnote import ops
+
+    if args.models_cmd == "fetch":
+        res = ops.fetch_models(settings, log=lambda m: print(m, file=sys.stderr))
+    else:
+        res = ops.verify_models(settings)
+    for m in res.values():
+        print(f"{'ok  ' if m['ok'] else 'MISS'} {m['detail']}  ({', '.join(m['needed_by'])})")
+    return 0 if all(m["ok"] for m in res.values()) else 1
+
+
+def cmd_cache(args, settings) -> int:
+    from figurefootnote import portable
+
+    with db.connect(settings.database_url, read_only=args.cache_cmd == "export") as conn:
+        if args.cache_cmd == "export":
+            res = portable.export_caches(conn, Path(args.dir), all_answers=args.all)
+        else:
+            res = portable.import_caches(conn, Path(args.dir), only=args.only)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_backup(args, settings) -> int:
+    from figurefootnote import portable
+
+    store = _store(settings)
+    if args.backup_cmd == "objects":
+        res = portable.backup_objects(store, Path(args.out))
+    else:
+        res = portable.restore_objects(store, Path(args.src))
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_documents(args, settings) -> int:
+    with db.connect(settings.database_url) as conn:
+        try:
+            res = repo.delete_document(
+                conn, _store(settings), args.key, keep_cache=args.keep_cache, dry_run=not args.yes
+            )
+        except LookupError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    if not args.yes:
+        print(
+            f"would delete {res['document']}: {res['versions']} version(s), {res['builds']}"
+            f" build(s), {res['answers']} stored answer(s) that quote it, and"
+            f" {res['cached_results']} cached figure result(s). Re-run with --yes to delete."
+        )
+        return 1
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_inspect(args, settings) -> int:
     from figurefootnote.api import queries
 
@@ -520,6 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
     ing.add_argument("source")
     ing.add_argument("--document-key", help="stable slug; default derived from the source name")
     ing.add_argument("--title")
+    ing.add_argument("--quiet", action="store_true", help="no start-up note on stderr")
     ing.add_argument("--rebuild", action="store_true", help="re-extract even if already built")
     ing.add_argument(
         "--allow-degraded",
@@ -602,6 +708,42 @@ def build_parser() -> argparse.ArgumentParser:
     ea.add_argument("--out", default="eval/runs")
     ea.add_argument("--allow-held-out", action="store_true")
 
+    dr = sub.add_parser("doctor", help="readiness checks (database, migrations, store, models)")
+    dr.add_argument("--need", choices=["api", "ingest", "all"], default="all")
+    dr.add_argument("--json", action="store_true")
+
+    mo = sub.add_parser("models", help="pinned models in the Hugging Face cache")
+    mosub = mo.add_subparsers(dest="models_cmd", required=True)
+    mosub.add_parser("fetch", help="download every pinned model (needs network)")
+    mosub.add_parser("verify", help="check every pinned model is cached at its commit")
+
+    ca = sub.add_parser("cache", help="export/import model-output caches (release artifacts)")
+    casub = ca.add_subparsers(dest="cache_cmd", required=True)
+    for name in ("export", "import"):
+        c = casub.add_parser(name)
+        c.add_argument("dir")
+        if name == "export":
+            c.add_argument("--all", action="store_true", help="include superseded eval runs")
+        else:
+            c.add_argument("--only", choices=["annotations", "answers"])
+
+    bk = sub.add_parser("backup", help="object-store backup (the database: scripts/backup.sh)")
+    bksub = bk.add_subparsers(dest="backup_cmd", required=True)
+    bo = bksub.add_parser("objects", help="mirror the bucket to a directory")
+    bo.add_argument("--out", required=True)
+    br = bksub.add_parser("restore-objects", help="upload a mirror made by `backup objects`")
+    br.add_argument("--from", dest="src", required=True)
+
+    dc = sub.add_parser("documents", help="manage documents")
+    dcsub = dc.add_subparsers(dest="documents_cmd", required=True)
+    dd = dcsub.add_parser("delete", help="remove a document, its builds, objects and answers")
+    dd.add_argument("key")
+    dd.add_argument(
+        "--yes", action="store_true", help="really delete (default: show what would go)"
+    )
+    dd.add_argument("--keep-cache", action="store_true",
+                    help="keep cached figure descriptions (a re-ingest is then free)")  # fmt: skip
+
     ins = sub.add_parser("inspect", help="print a page's extracted evidence")
     ins.add_argument("document_key")
     ins.add_argument("--page", type=int, default=1)
@@ -610,6 +752,10 @@ def build_parser() -> argparse.ArgumentParser:
     srv = sub.add_parser("serve", help="run the inspection API (one process)")
     srv.add_argument("--host", default="127.0.0.1")
     srv.add_argument("--port", type=int, default=8000)
+
+    wk = sub.add_parser("worker", help="ingest PDFs uploaded in the browser (one at a time)")
+    wk.add_argument("--once", action="store_true", help="exit when the queue is empty")
+    wk.add_argument("--poll-s", type=float, default=2.0, help="queue poll interval")
     return p
 
 
@@ -629,10 +775,16 @@ def main(argv: list[str] | None = None) -> int:
         "search": cmd_search,
         "collections": cmd_collections,
         "ask": cmd_ask,
+        "doctor": cmd_doctor,
+        "documents": cmd_documents,
+        "cache": cmd_cache,
+        "backup": cmd_backup,
+        "models": cmd_models,
         "answers": cmd_answers,
         "eval": cmd_eval,
         "inspect": cmd_inspect,
         "serve": cmd_serve,
+        "worker": cmd_worker,
     }
     return handlers[args.cmd](args, settings)
 

@@ -75,3 +75,25 @@ form.search input[type=text] { flex: 1; min-width: 280px; padding: 4px 6px; }
 .st-citation_failed, .st-provider_error, .st-budget_exceeded { background: #ffe3e3; }
 .st-no_evidence, .st-policy_blocked { background: #e9ecef; }
 .recent { padding-left: 18px; }
+
+/* 0.2.0: upload, ingest jobs, delete */
+.notice { padding: 6px 10px; margin: 8px 0; background: #d3f9d8; border-radius: 4px; max-width: 760px; }
+.upload { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; margin: 10px 0 14px; border: 1px dashed var(--line); border-radius: 6px; background: var(--bg); max-width: 980px; }
+.upload input[type=text] { padding: 3px 6px; width: 170px; }
+.upload progress { width: 160px; }
+.upload .msg { flex-basis: 100%; }
+.upload .msg:empty { display: none; }
+table.jobs { margin-bottom: 14px; }
+.job-progress { min-width: 420px; }
+.job-progress progress { width: 100%; max-width: 520px; height: 12px; }
+ol.steps { display: flex; gap: 4px; list-style: none; margin: 0 0 4px; padding: 0; font-size: 11px; }
+ol.steps li { padding: 1px 8px; border-radius: 10px; background: #e9ecef; color: var(--muted); }
+ol.steps li.done { background: #d3f9d8; color: var(--fg); }
+ol.steps li.current { background: #1971c2; color: #fff; }
+button.linkbtn { border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-decoration: underline; }
+a.danger, button.danger { color: #c92a2a; }
+button.danger { padding: 4px 12px; border: 1px solid #c92a2a; background: #fff5f5; border-radius: 4px; cursor: pointer; }
+button.danger:disabled { opacity: .5; cursor: default; }
+.nowrap { white-space: nowrap; }
+.pick { display: inline-flex; gap: 4px; align-items: center; }
+form.inline { display: inline; margin: 0; }

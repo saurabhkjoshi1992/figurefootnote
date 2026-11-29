@@ -8,7 +8,8 @@ Dataset lines extend the retrieval format (`evaluation.py`):
 
 key_facts: each fact is a string or a list of alternatives (any one suffices).
   numeric fact  ("1110", "0.98")  the number must appear among the answer's numbers
-                                  (commas ignored; [E#] markers are not numbers)
+                                  (commas ignored; [E#] markers are not numbers;
+                                  scientific forms count: 1e-4, 1 x 10^-4, 10⁻⁴)
   text fact     ("field team B")  case-, space- and punctuation-insensitive substring
 A question with an empty key_facts list is not scored for key-fact accuracy (search-style
 prompts such as "Prandtl-Meyer expansion" have no single required fact).
@@ -19,8 +20,10 @@ Metrics (overall and by gold kind):
   status distribution
   gold citation rate     answered questions citing at least one gold region (page level too)
   key-fact accuracy      answered, and every key fact present
-  abstention             insufficient_evidence on unanswerables; false abstention on
-                         answerables
+  abstention             insufficient_evidence on unanswerables (false-premise ones
+                         excluded); false abstention on answerables
+  false premise          `false_premise: true` questions are handled when the model
+                         abstains, or answers with every key fact of the correction
   quote-verified and numbers-supported rates, tokens, latency, HTTP attempts
 """
 
@@ -37,12 +40,34 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from figurefootnote import evaluation as retrieval_eval
+from figurefootnote.answer.package import limits_for
 from figurefootnote.answer.validate import MARKER_GROUP
 from figurefootnote.enrich.provenance import numbers_in
+from figurefootnote.providers import registry
 from figurefootnote.providers.base import CallBudget
 
 ANSWERED = ("answered", "answered_with_warnings")
 _NUMBER = re.compile(r"^[-+−]?\d[\d,]*(?:\.\d+)?$")
+
+
+_SUPERSCRIPT = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
+_SUP_RUN = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+")
+_SCI = re.compile(
+    r"(?<![\w.])(\d+(?:\.\d+)?)\s*(?:[eE]\s*([-+−]?\d+)\b|[×x·*]\s*10\s*\^\s*\{?([-+−]?\d+)\}?)"
+)
+_POW10 = re.compile(r"(?<![\w.])10\s*\^\s*\{?([-+−]?\d+)\}?")
+
+
+def answer_numbers(text: str) -> set[float]:
+    """Numbers in an answer, scientific notation included: 1e-4, 1 x 10^-4, 10^-4, 10⁻⁴."""
+    t = _SUP_RUN.sub(lambda m: "^" + m.group().translate(_SUPERSCRIPT), text or "")
+    nums = set(numbers_in(t))
+    for m in _SCI.finditer(t):
+        exp = (m.group(2) or m.group(3)).replace("−", "-")
+        nums.add(round(float(m.group(1)) * 10 ** int(exp), 12))
+    for m in _POW10.finditer(t):
+        nums.add(round(10 ** int(m.group(1).replace("−", "-")), 12))
+    return {round(n, 9) for n in nums}
 
 
 def _alnum(text: str) -> str:
@@ -52,7 +77,7 @@ def _alnum(text: str) -> str:
 def fact_present(answer: str, fact) -> bool:
     alternatives = fact if isinstance(fact, list) else [fact]
     text = MARKER_GROUP.sub(" ", answer or "")
-    nums = numbers_in(text)
+    nums = answer_numbers(text)
     for alt in alternatives:
         alt = str(alt).strip()
         if _NUMBER.match(alt):
@@ -111,6 +136,12 @@ def score(q: dict, a: dict) -> dict:
         hits = [fact_present(a["answer_text"] or "", f) for f in facts]
         row["key_facts_hit"] = hits
         row["key_facts_ok"] = answered and all(hits)
+    if not answerable and q.get("false_premise"):
+        row["false_premise"] = True
+        corrected = (
+            answered and bool(facts) and all(fact_present(a["answer_text"] or "", f) for f in facts)
+        )
+        row["false_premise_ok"] = a["status"] == "insufficient_evidence" or corrected
     return row
 
 
@@ -139,7 +170,8 @@ def _dist(values: list) -> dict | None:
 
 def aggregate(rows: list[dict]) -> dict:
     ans = [r for r in rows if r["answerable"]]
-    una = [r for r in rows if not r["answerable"]]
+    una = [r for r in rows if not r["answerable"] and not r.get("false_premise")]
+    premise = [r for r in rows if r.get("false_premise")]
     fresh = [r for r in rows if not r["cache_hit"]]
     with_cites = [r for r in rows if r["citations"]]
     return {
@@ -166,6 +198,7 @@ def aggregate(rows: list[dict]) -> dict:
             ans, lambda r: r.get("key_facts_ok"), lambda r: "key_facts_ok" in r
         ),
         "abstention_unanswerable": _rate(una, lambda r: r["status"] == "insufficient_evidence"),
+        "false_premise_handled": _rate(premise, lambda r: r["false_premise_ok"]),
         "false_abstention_answerable": _rate(ans, lambda r: r["status"] == "insufficient_evidence"),
         "quote_verified": _ratio(rows, "quotes_verified", "quotes"),
         "numbers_supported": _ratio(rows, "numbers_supported", "claims_with_numbers"),
@@ -234,11 +267,19 @@ def run(
         "dataset_sha256": digest,
         "questions": len(items),
         "reviewed_questions": sum(1 for q in items if q.get("reviewed")),
+        "splits": dict(sorted(Counter(q.get("split", "dev") for q in items).items())),
         "filters": {"limit": limit, "kinds": kinds},
         "provider": getattr(provider, "provider", None),
         "model": getattr(provider, "model", None),
         "prompt_version": getattr(provider, "prompt_version", None),
-        "settings": answer_settings(settings, "hybrid", images),
+        "settings": answer_settings(
+            settings,
+            "hybrid",
+            images,
+            limits_for(
+                settings, registry.profile_for(provider) if provider else None, images=images
+            ),
+        ),
         "pinned": first_pinned,
         "run": {
             "http_attempts": budget.calls,
@@ -297,6 +338,7 @@ def render_report(m: dict, rows: list[dict]) -> str:
         f"| gold region in the evidence sent | {_fmt(o['gold_in_evidence_region'])} |",
         f"| key-fact accuracy | {_fmt(o['key_fact_accuracy'])} |",
         f"| abstention on unanswerables | {_fmt(o['abstention_unanswerable'])} |",
+        f"| false premise handled (abstained or corrected) | {_fmt(o['false_premise_handled'])} |",
         f"| false abstention on answerables | {_fmt(o['false_abstention_answerable'])} |",
         f"| quotes verified | {_fmt(o['quote_verified'])} |",
         f"| claims with numbers supported | {_fmt(o['numbers_supported'])} |",

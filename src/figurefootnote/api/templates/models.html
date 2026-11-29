@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}models · figurefootnote{% endblock %}
+{% block body %}
+<h1>Answer models</h1>
+<p class="small">These are the only models the <a href="/ask">ask</a> page offers. Models set in <code>.env</code> (<code>FF_ANSWER_MODEL</code>, <code>FF_ANSWER_MODELS</code>) are fixed here; models added on this page can be removed. A model can be used once its provider's API key is in <code>.env</code>.</p>
+{% if notice %}<div class="notice">{{ notice }}</div>{% endif %}
+{% if error %}<div class="detail warn">{{ error }}</div>{% endif %}
+{% set by_provider = choices|groupby("provider") %}
+<table class="grid">
+  <thead><tr><th>provider</th><th>model</th><th>status</th><th>from</th><th></th></tr></thead>
+  <tbody>
+  {% for p, items in by_provider %}{% for c in items %}
+  <tr>
+    <td>{{ p }}</td>
+    <td><code>{{ c.model }}</code>{% if c.value == default_choice %} <span class="badge st-ok">default</span>{% endif %}</td>
+    <td>{% if c.usable %}<span class="badge st-ok">ready</span>{% else %}<span class="badge st-failed">not usable</span> <span class="small">{{ c.why }}</span>{% endif %}</td>
+    <td class="small">{{ ".env" if c.source == "env" else "added here" }}</td>
+    <td>{% if allow_changes and c.source == "ui" %}
+      <form method="post" action="/models/remove" class="inline">
+        <input type="hidden" name="provider" value="{{ c.provider }}"><input type="hidden" name="model" value="{{ c.model }}">
+        <button class="linkbtn">remove</button>
+      </form>{% endif %}</td>
+  </tr>
+  {% endfor %}{% else %}
+  <tr><td colspan="5" class="muted">No answer model is configured.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if allow_changes %}
+<h2>Add a model</h2>
+<form method="post" action="/models" class="small">
+  <label>provider
+    <select name="provider">{% for p in providers %}<option value="{{ p }}"{% if form.provider == p %} selected{% endif %}>{{ p }}</option>{% endfor %}</select>
+  </label>
+  <label>model ID <input type="text" name="model" value="{{ form.model or '' }}" placeholder="e.g. claude-sonnet-5-5" size="32" required autocomplete="off"></label>
+  <button>Add</button>
+</form>
+<p class="small muted">Use the exact model ID from the provider's documentation (a dated or pinned ID where one exists). It is not checked when you add it: a wrong ID shows up as a provider error on the first question that uses it, which counts as one call against the daily cap.</p>
+{% else %}
+<p class="muted small">Changes from the web UI are off (FF_UI_ALLOW_CHANGES=false). Add models to <code>FF_ANSWER_MODELS</code> in <code>.env</code> instead.</p>
+{% endif %}
+{% endblock %}

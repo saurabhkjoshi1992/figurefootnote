@@ -1,0 +1,323 @@
+{
+  "dataset": "eval/dev.jsonl",
+  "dataset_sha256": "8c575d14bf7249736764a7a852891c4eb3d350e4d1a8ea186240ce7d0055ef6f",
+  "questions": 45,
+  "skipped_unanswerable": 8,
+  "splits": {
+    "dev": 45
+  },
+  "reviewed_questions": 45,
+  "no_visual": false,
+  "modes": {
+    "lexical": {
+      "overall": {
+        "n": 45,
+        "page_recall@1": 0.6889,
+        "page_recall@5": 0.9333,
+        "page_recall@10": 0.9333,
+        "page_recall@20": 0.9556,
+        "page_mrr@10": 0.7756,
+        "page_ndcg@10": 0.7953,
+        "region_recall@1": 0.4,
+        "region_recall@5": 0.8222,
+        "region_recall@10": 0.8889,
+        "region_recall@20": 0.9333,
+        "region_mrr@10": 0.5765,
+        "region_ndcg@10": 0.6193
+      },
+      "by_kind": {
+        "figure": {
+          "n": 16,
+          "page_recall@1": 0.6875,
+          "page_recall@5": 0.875,
+          "page_recall@10": 0.875,
+          "page_recall@20": 0.9375,
+          "page_mrr@10": 0.7656,
+          "page_ndcg@10": 0.7569,
+          "region_recall@1": 0.375,
+          "region_recall@5": 0.8125,
+          "region_recall@10": 0.8125,
+          "region_recall@20": 0.9375,
+          "region_mrr@10": 0.5677,
+          "region_ndcg@10": 0.5981
+        },
+        "scan": {
+          "n": 6,
+          "page_recall@1": 0.8333,
+          "page_recall@5": 1.0,
+          "page_recall@10": 1.0,
+          "page_recall@20": 1.0,
+          "page_mrr@10": 0.8667,
+          "page_ndcg@10": 0.8978,
+          "region_recall@1": 0.5,
+          "region_recall@5": 0.8333,
+          "region_recall@10": 1.0,
+          "region_recall@20": 1.0,
+          "region_mrr@10": 0.6627,
+          "region_ndcg@10": 0.7558
+        },
+        "table": {
+          "n": 9,
+          "page_recall@1": 0.6667,
+          "page_recall@5": 0.8889,
+          "page_recall@10": 0.8889,
+          "page_recall@20": 0.8889,
+          "page_mrr@10": 0.7444,
+          "page_ndcg@10": 0.7798,
+          "region_recall@1": 0.5556,
+          "region_recall@5": 0.7778,
+          "region_recall@10": 0.7778,
+          "region_recall@20": 0.7778,
+          "region_mrr@10": 0.6667,
+          "region_ndcg@10": 0.6958
+        },
+        "text": {
+          "n": 14,
+          "page_recall@1": 0.6429,
+          "page_recall@5": 1.0,
+          "page_recall@10": 1.0,
+          "page_recall@20": 1.0,
+          "page_mrr@10": 0.7679,
+          "page_ndcg@10": 0.8053,
+          "region_recall@1": 0.2857,
+          "region_recall@5": 0.8571,
+          "region_recall@10": 1.0,
+          "region_recall@20": 1.0,
+          "region_mrr@10": 0.4917,
+          "region_ndcg@10": 0.5358
+        }
+      },
+      "seconds": 0.34
+    },
+    "dense": {
+      "overall": {
+        "n": 45,
+        "page_recall@1": 0.8889,
+        "page_recall@5": 0.9333,
+        "page_recall@10": 0.9556,
+        "page_recall@20": 1.0,
+        "page_mrr@10": 0.9102,
+        "page_ndcg@10": 0.8971,
+        "region_recall@1": 0.6222,
+        "region_recall@5": 0.8889,
+        "region_recall@10": 0.9556,
+        "region_recall@20": 0.9778,
+        "region_mrr@10": 0.7546,
+        "region_ndcg@10": 0.7579
+      },
+      "by_kind": {
+        "figure": {
+          "n": 16,
+          "page_recall@1": 0.8125,
+          "page_recall@5": 0.875,
+          "page_recall@10": 0.9375,
+          "page_recall@20": 1.0,
+          "page_mrr@10": 0.8516,
+          "page_ndcg@10": 0.8232,
+          "region_recall@1": 0.375,
+          "region_recall@5": 0.875,
+          "region_recall@10": 0.9375,
+          "region_recall@20": 1.0,
+          "region_mrr@10": 0.612,
+          "region_ndcg@10": 0.6522
+        },
+        "scan": {
+          "n": 6,
+          "page_recall@1": 1.0,
+          "page_recall@5": 1.0,
+          "page_recall@10": 1.0,
+          "page_recall@20": 1.0,
+          "page_mrr@10": 1.0,
+          "page_ndcg@10": 1.0,
+          "region_recall@1": 0.8333,
+          "region_recall@5": 1.0,
+          "region_recall@10": 1.0,
+          "region_recall@20": 1.0,
+          "region_mrr@10": 0.9167,
+          "region_ndcg@10": 0.9135
+        },
+        "table": {
+          "n": 9,
+          "page_recall@1": 0.8889,
+          "page_recall@5": 0.8889,
+          "page_recall@10": 0.8889,
+          "page_recall@20": 1.0,
+          "page_mrr@10": 0.8889,
+          "page_ndcg@10": 0.8889,
+          "region_recall@1": 0.5556,
+          "region_recall@5": 0.6667,
+          "region_recall@10": 0.8889,
+          "region_recall@20": 0.8889,
+          "region_mrr@10": 0.6481,
+          "region_ndcg@10": 0.7048
+        },
+        "text": {
+          "n": 14,
+          "page_recall@1": 0.9286,
+          "page_recall@5": 1.0,
+          "page_recall@10": 1.0,
+          "page_recall@20": 1.0,
+          "page_mrr@10": 0.9524,
+          "page_ndcg@10": 0.9427,
+          "region_recall@1": 0.8571,
+          "region_recall@5": 1.0,
+          "region_recall@10": 1.0,
+          "region_recall@20": 1.0,
+          "region_mrr@10": 0.9167,
+          "region_ndcg@10": 0.8462
+        }
+      },
+      "seconds": 6.88
+    },
+    "hybrid": {
+      "overall": {
+        "n": 45,
+        "page_recall@1": 0.8222,
+        "page_recall@5": 0.9333,
+        "page_recall@10": 0.9556,
+        "page_recall@20": 0.9556,
+        "page_mrr@10": 0.881,
+        "page_ndcg@10": 0.8755,
+        "region_recall@1": 0.6222,
+        "region_recall@5": 0.9111,
+        "region_recall@10": 0.9556,
+        "region_recall@20": 0.9556,
+        "region_mrr@10": 0.746,
+        "region_ndcg@10": 0.7584
+      },
+      "by_kind": {
+        "figure": {
+          "n": 16,
+          "page_recall@1": 0.8125,
+          "page_recall@5": 0.875,
+          "page_recall@10": 0.9375,
+          "page_recall@20": 0.9375,
+          "page_mrr@10": 0.8527,
+          "page_ndcg@10": 0.8203,
+          "region_recall@1": 0.625,
+          "region_recall@5": 0.8125,
+          "region_recall@10": 0.9375,
+          "region_recall@20": 0.9375,
+          "region_mrr@10": 0.7262,
+          "region_ndcg@10": 0.7367
+        },
+        "scan": {
+          "n": 6,
+          "page_recall@1": 1.0,
+          "page_recall@5": 1.0,
+          "page_recall@10": 1.0,
+          "page_recall@20": 1.0,
+          "page_mrr@10": 1.0,
+          "page_ndcg@10": 1.0,
+          "region_recall@1": 0.6667,
+          "region_recall@5": 1.0,
+          "region_recall@10": 1.0,
+          "region_recall@20": 1.0,
+          "region_mrr@10": 0.7917,
+          "region_ndcg@10": 0.8469
+        },
+        "table": {
+          "n": 9,
+          "page_recall@1": 0.7778,
+          "page_recall@5": 0.8889,
+          "page_recall@10": 0.8889,
+          "page_recall@20": 0.8889,
+          "page_mrr@10": 0.8333,
+          "page_ndcg@10": 0.8479,
+          "region_recall@1": 0.5556,
+          "region_recall@5": 0.8889,
+          "region_recall@10": 0.8889,
+          "region_recall@20": 0.8889,
+          "region_mrr@10": 0.6704,
+          "region_ndcg@10": 0.7242
+        },
+        "text": {
+          "n": 14,
+          "page_recall@1": 0.7857,
+          "page_recall@5": 1.0,
+          "page_recall@10": 1.0,
+          "page_recall@20": 1.0,
+          "page_mrr@10": 0.8929,
+          "page_ndcg@10": 0.9029,
+          "region_recall@1": 0.6429,
+          "region_recall@5": 1.0,
+          "region_recall@10": 1.0,
+          "region_recall@20": 1.0,
+          "region_mrr@10": 0.7976,
+          "region_ndcg@10": 0.7673
+        }
+      },
+      "seconds": 2.76
+    }
+  },
+  "index_versions": {
+    "attention-is-all-you-need": {
+      "index_version_id": "c51bb845-9633-47be-b5f3-6d2b10b123f6",
+      "build_id": "6511c489-e517-450e-bf60-33769a090929",
+      "pipeline_fingerprint": "77f605dfb5e3fc22",
+      "embedding": "BAAI/bge-base-en-v1.5@a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+    },
+    "inspection-notice": {
+      "index_version_id": "e3c01a50-88f8-4bf5-b084-2284efaf916a",
+      "build_id": "1bf627dd-0dd0-4070-bc59-dcb439da5d90",
+      "pipeline_fingerprint": "77f605dfb5e3fc22",
+      "embedding": "BAAI/bge-base-en-v1.5@a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+    },
+    "main": {
+      "index_version_id": "01a823e2-ed28-4e6d-bda3-6739dd584d6e",
+      "build_id": "5fc3e165-4b93-45dc-9966-c5399a1a40a8",
+      "pipeline_fingerprint": "77f605dfb5e3fc22",
+      "embedding": "BAAI/bge-base-en-v1.5@a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+    },
+    "main-28b5dd65": {
+      "index_version_id": "cc712388-4924-420f-8f94-9f4150d4eea4",
+      "build_id": "844e1819-da52-4207-b250-1d2db36d7a9f",
+      "pipeline_fingerprint": "77f605dfb5e3fc22",
+      "embedding": "BAAI/bge-base-en-v1.5@a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+    },
+    "naca-1135-image-only-p1-4": {
+      "index_version_id": "63aaeda8-e652-460e-a7df-ce56cfde6212",
+      "build_id": "5bf36159-61b9-498a-80e9-1df63113fd33",
+      "pipeline_fingerprint": "77f605dfb5e3fc22",
+      "embedding": "BAAI/bge-base-en-v1.5@a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+    },
+    "naca-report-1135": {
+      "index_version_id": "61cf678c-3f81-45b8-9515-8cfbd303be90",
+      "build_id": "e1af8ad6-e6bd-4cc4-a9ef-49ab153431f8",
+      "pipeline_fingerprint": "77f605dfb5e3fc22",
+      "embedding": "BAAI/bge-base-en-v1.5@a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+    },
+    "naca-tn-708": {
+      "index_version_id": "bf829c77-4a2e-4eb3-ace2-383649acf050",
+      "build_id": "4b7ebf0a-22e0-4290-9004-195c6cf5af0c",
+      "pipeline_fingerprint": "77f605dfb5e3fc22",
+      "embedding": "BAAI/bge-base-en-v1.5@a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+    },
+    "report": {
+      "index_version_id": "38f58ddb-51c8-457e-b872-20894107a877",
+      "build_id": "3f623128-691e-4db3-b8b5-714bd6af6a7f",
+      "pipeline_fingerprint": "77f605dfb5e3fc22",
+      "embedding": "BAAI/bge-base-en-v1.5@a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+    },
+    "resnet-1512.03385": {
+      "index_version_id": "7b1608da-cfd6-4377-9710-176efda2cef9",
+      "build_id": "326d7347-0dcb-465d-966c-de67fd4a9c4a",
+      "pipeline_fingerprint": "77f605dfb5e3fc22",
+      "embedding": "BAAI/bge-base-en-v1.5@a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+    }
+  },
+  "settings": {
+    "retrieval_top_n": 50,
+    "rrf_k": 60,
+    "fts_config": "english",
+    "fts_match": "any",
+    "dense_search": "exact",
+    "hnsw_ef_search": 100,
+    "region_threshold": 0.5
+  },
+  "host": {
+    "machine": "aarch64",
+    "python": "3.12.16"
+  },
+  "created_at": "20261129T111244Z"
+}

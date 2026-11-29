@@ -24,6 +24,7 @@ import numpy as np
 import psycopg
 from psycopg.types.json import Jsonb
 
+from figurefootnote import progress
 from figurefootnote.enrich.enrich import load_annotations
 from figurefootnote.index.chunking import CHUNKER_VERSION, BuildContent, Rep, chunk_build
 from figurefootnote.index.embedding import Embedder, to_pgvector
@@ -112,6 +113,7 @@ def _insert_embeddings(
     t0 = time.monotonic()
     step = 256  # rows embedded and written per round trip
     for i in range(0, len(reps), step):
+        progress.report("index", i, len(reps))
         vecs = embedder.embed_passages([r.text for r in reps[i : i + step]])
         with (
             conn.transaction(),
@@ -121,7 +123,26 @@ def _insert_embeddings(
         ):
             for rid, v in zip(ids[i : i + step], vecs, strict=True):
                 cp.write_row((rid, iv_id, to_pgvector(v)))
+    progress.report("index", len(reps), len(reps))
     return time.monotonic() - t0
+
+
+def self_retrieval_outcome(own_id: int, own_d: float, top: list[dict],
+                           evidence: dict[int, list]) -> str:  # fmt: skip
+    """hit | near_tie | sibling_tie | miss for one sampled representation.
+
+    `top`: the exact top-k by distance ({id, d}); `evidence`: representation id -> its
+    evidence element ids. A sibling tie: every representation ranked above it shares an
+    evidence element with it (chunks of one table or figure), so the order among them
+    says nothing about misattached vectors."""
+    if own_id in {t["id"] for t in top}:
+        return "hit"
+    if top and own_d <= top[-1]["d"] + NEAR_TIE:
+        return "near_tie"
+    mine = set(evidence.get(own_id) or ())
+    if top and mine and all(mine & set(evidence.get(t["id"]) or ()) for t in top):
+        return "sibling_tie"
+    return "miss"
 
 
 def validate_index(conn: psycopg.Connection, iv_id: UUID, build_id: UUID, embedder) -> dict:
@@ -158,7 +179,10 @@ def validate_index(conn: psycopg.Connection, iv_id: UUID, build_id: UUID, embedd
     #     vector (cosine >= ALIGNMENT_MIN). Catches vectors attached to the wrong row.
     #  2. self-retrieval: the text embedded as a query ranks its own representation in
     #     the top 3, or within NEAR_TIE of the 3rd result. Near-ties are reported, not
-    #     failed: OCR'd number tables can be genuinely indistinguishable to BGE.
+    #     failed: OCR'd number tables can be genuinely indistinguishable to BGE. So are
+    #     "sibling ties": everything ranked above it is another chunk of the same evidence
+    #     element (row groups of one table repeat its caption and header). A miss against
+    #     any unrelated representation still fails (see `self_retrieval_outcome`).
     sample = conn.execute(
         "SELECT r.id, r.text, e.embedding::text AS emb FROM representations r"
         " JOIN embeddings_768 e ON e.representation_id = r.id"
@@ -188,17 +212,25 @@ def validate_index(conn: psycopg.Connection, iv_id: UUID, build_id: UUID, embedd
                     " WHERE representation_id = %s",
                     (q, x["id"]),
                 ).fetchone()["d"]
-            if x["id"] in {t["id"] for t in top}:
-                continue
-            if top and own <= top[-1]["d"] + NEAR_TIE:
-                near_ties.append(x["id"])
-            else:
+            evidence = {
+                r["representation_id"]: r["els"]
+                for r in conn.execute(
+                    "SELECT representation_id, array_agg(element_id) AS els"
+                    " FROM representation_evidence WHERE representation_id = ANY(%s)"
+                    " GROUP BY 1",
+                    ([x["id"], *(t["id"] for t in top)],),
+                )
+            }
+            outcome = self_retrieval_outcome(x["id"], own, top, evidence)
+            if outcome == "miss":
                 misses.append(x["id"])
+            elif outcome in ("near_tie", "sibling_tie"):
+                near_ties.append(x["id"])
         checks["alignment"] = {"sampled": len(picked), "misaligned": misaligned}
         checks["self_retrieval"] = {
             "sampled": len(picked),
             "misses": misses,
-            "near_ties": near_ties,
+            "near_ties": near_ties,  # including sibling ties
         }
         if misaligned:
             errors.append(f"alignment: {len(misaligned)}/{len(picked)} stored vectors differ")

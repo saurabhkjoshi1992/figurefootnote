@@ -497,7 +497,7 @@ def test_an_unexpected_provider_exception_is_a_provider_error(
     assert a["status"] == "provider_error" and "provider bug" in a["error"]
 
 
-def test_semaphore_returns_503_while_an_answer_is_in_flight(library, service_settings, store, bge):
+def test_a_full_answer_queue_returns_429_with_retry_after(library, service_settings, store, bge):
     import threading
 
     started, release = threading.Event(), threading.Event()
@@ -508,16 +508,21 @@ def test_semaphore_returns_503_while_an_answer_is_in_flight(library, service_set
             release.wait(10)
             return super().answer(req, budget, repair)
 
-    one = service_settings.model_copy(update={"answer_max_concurrent": 1})
+    one = service_settings.model_copy(update={"answer_max_concurrent": 1,
+                                              "answer_max_waiting": 0})  # fmt: skip
     app = create_app(one, store, embedder=bge, answer_provider=Slow())
     body = {"question": "East headcount", "documents": ["report"]}
     with TestClient(app) as client:
         result = {}
         t = threading.Thread(target=lambda: result.update(r=client.post("/api/answers", json=body)))
         t.start()
-        assert started.wait(30)
-        assert client.post("/api/answers", json=body).status_code == 503
-        release.set()
+        try:
+            assert started.wait(30)
+            busy = client.post("/api/answers", json=body)
+            assert busy.status_code == 429 and "queue is full" in busy.json()["detail"]
+            assert 1 <= int(busy.headers["retry-after"]) <= 30
+        finally:
+            release.set()
         t.join(30)
         assert result["r"].status_code == 200
         assert client.post("/api/answers", json=body).status_code == 200  # slot released
@@ -534,3 +539,396 @@ def test_cross_origin_form_post_is_refused(library, service_settings, store, bge
         r = client.post("/ask", content="q=East+headcount", follow_redirects=False,
                         headers={**form, "origin": "http://testserver"})  # fmt: skip
         assert r.status_code == 303
+
+
+# -- stage 5, part A: a local backend plugs in through the registry only --------------------
+
+from figurefootnote.enrich.describer import FakeDescriber  # noqa: E402
+from figurefootnote.providers import registry  # noqa: E402
+from figurefootnote.providers.registry import ProviderProfile  # noqa: E402
+
+
+class LocalAnswerer(FakeAnswerProvider):
+    provider, model = "ollama", "local-test-model"
+    hosted, supports_images = False, False
+
+
+class LocalDescriber(FakeDescriber):
+    provider, model = "ollama", "local-test-vlm"
+    hosted = False
+
+
+@pytest.fixture
+def local_backend(service_settings):
+    """What a stage-4 Ollama adapter will do: register a profile and factories. Nothing
+    else in the code base changes."""
+    registry.register(
+        ProviderProfile("ollama", hosted=False, supports_images=False, max_evidence_tokens=600),
+        answerer=lambda settings, client: LocalAnswerer(),
+        describer=lambda settings, client: LocalDescriber(),
+    )
+    yield service_settings.model_copy(update={
+        "answer_provider": "ollama", "answer_model": "local-test-model",
+        "vlm_provider": "ollama", "vlm_model": "local-test-vlm",
+        "local_only": True,  # a local backend is allowed in local-only mode
+    })  # fmt: skip
+    registry.unregister("ollama")
+
+
+def test_a_local_backend_answers_in_local_only_mode_with_text_only_packing(
+    library, conn, store, bge, local_backend
+):
+    from figurefootnote.answer.providers import answer_provider_from_settings
+
+    provider = answer_provider_from_settings(local_backend)
+    assert isinstance(provider, LocalAnswerer)
+    a = _ask(conn, store, bge, local_backend, provider, "Quarterly revenue chart for North in Q4",
+             documents=["report"])  # fmt: skip
+    assert a["status"] in ("answered", "answered_with_warnings"), a["validation"]
+    assert (a["provider"], a["model"], a["attempts"]) == ("ollama", "local-test-model", 1)
+    assert not any(e["image_artifact_id"] for e in a["evidence"])  # no images packed
+    assert a["validation"]["images_dropped"] == "ollama does not take images"
+    assert a["answer_settings"]["images"] is False
+    assert a["answer_settings"]["context_text_tokens"] == 600
+
+
+def test_a_local_backend_works_through_the_api_and_the_eval_unchanged(
+    library, conn, store, bge, local_backend, tmp_path
+):
+    import json as _json
+
+    from figurefootnote.answer import evaluation as answer_eval
+    from figurefootnote.answer.providers import answer_provider_from_settings
+
+    app = create_app(local_backend, store, embedder=bge)  # provider built from settings
+    with TestClient(app) as client:
+        r = client.post("/api/answers", json={"question": "East headcount",
+                                              "documents": ["report"]})  # fmt: skip
+        assert r.status_code == 200 and r.json()["provider"] == "ollama"
+        assert "ollama/local-test-model" in client.get("/ask").text
+
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text(_json.dumps({"id": "a1", "question": "What is the headcount in the East region?",
+                               "scope": {"documents": ["report"]}, "gold": [],
+                               "key_facts": [], "answerable": True}) + "\n")  # fmt: skip
+    out = answer_eval.run(conn, store, bge, local_backend,
+                          answer_provider_from_settings(local_backend), ds,
+                          out_root=tmp_path / "r")  # fmt: skip
+    m = _json.loads((out / "metrics.json").read_text())
+    assert m["provider"] == "ollama" and m["settings"]["images"] is False
+
+
+def test_a_local_describer_runs_in_local_only_mode(ingestor, conn, pdfs, store, bge,
+                                                   local_backend):  # fmt: skip
+    from figurefootnote.enrich.classifier import FakeFigureClassifier
+    from figurefootnote.enrich.describer import describer_from_settings
+    from figurefootnote.index.service import BuildIndexer
+
+    describer = describer_from_settings(local_backend)
+    assert isinstance(describer, LocalDescriber)
+    r = ingestor.ingest(str(pdfs["report"]))
+    stats = BuildIndexer(local_backend, store, bge, FakeFigureClassifier(), describer).enrich(
+        conn, r.build_id, budget=CallBudget(5)
+    )
+    assert stats["description"] == {"ok": 1} and describer.calls == 1  # not skipped_policy
+
+
+# -- stage 5, part B: admission control, deadline, disconnects, daily cap ------------------
+
+
+class Blocking(FakeAnswerProvider):
+    """Holds its slot until released; counts provider calls."""
+
+    def __init__(self):
+        super().__init__()
+        self.started, self.release = threading.Event(), threading.Event()
+        self.entered = 0  # provider calls started (calls counts finished ones)
+
+    def answer(self, req, budget, repair=None):
+        self.entered += 1
+        self.started.set()
+        self.release.wait(20)
+        return super().answer(req, budget, repair)
+
+
+import threading  # noqa: E402
+
+BODY = {"question": "East headcount", "documents": ["report"]}
+
+
+def test_a_queued_request_gets_429_when_its_wait_times_out(library, service_settings, store,
+                                                            bge):  # fmt: skip
+    s = service_settings.model_copy(update={"answer_max_concurrent": 1, "answer_max_waiting": 1,
+                                            "answer_queue_timeout_s": 0.5})  # fmt: skip
+    slow = Blocking()
+    app = create_app(s, store, embedder=bge, answer_provider=slow)
+    with TestClient(app) as client:
+        t = threading.Thread(target=lambda: client.post("/api/answers", json=BODY))
+        t.start()
+        try:
+            assert slow.started.wait(30)
+            r = client.post("/api/answers", json=BODY)
+            assert r.status_code == 429 and "no slot within 0.5 s" in r.json()["detail"]
+            assert r.headers["retry-after"]
+        finally:
+            slow.release.set()
+            t.join(30)
+        assert slow.calls == 1
+
+
+def test_a_client_that_disconnects_while_queued_causes_no_provider_call(
+    library, service_settings, store, bge
+):
+    import asyncio
+    import json as _json
+    import time as _time
+
+    s = service_settings.model_copy(update={"answer_max_concurrent": 1, "answer_max_waiting": 2,
+                                            "answer_queue_timeout_s": 15})  # fmt: skip
+    slow = Blocking()
+    app = create_app(s, store, embedder=bge, answer_provider=slow)
+    with TestClient(app) as client:
+        t = threading.Thread(target=lambda: client.post("/api/answers", json=BODY))
+        t.start()
+        try:
+            assert slow.started.wait(30)
+
+            async def disconnecting_request() -> list[dict]:
+                body = _json.dumps(BODY).encode()
+                state = {"sent": False, "at": None}
+
+                async def receive():
+                    if not state["sent"]:
+                        state["sent"], state["at"] = True, _time.monotonic()
+                        return {"type": "http.request", "body": body, "more_body": False}
+                    if _time.monotonic() - state["at"] > 0.5:  # the client hangs up
+                        return {"type": "http.disconnect"}
+                    await asyncio.sleep(3600)
+
+                sent: list[dict] = []
+
+                async def send(message):
+                    sent.append(message)
+
+                scope = {
+                    "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                    "method": "POST", "scheme": "http", "path": "/api/answers",
+                    "raw_path": b"/api/answers", "query_string": b"", "root_path": "",
+                    "headers": [(b"content-type", b"application/json"), (b"host", b"testserver")],
+                    "client": ("127.0.0.1", 50000), "server": ("testserver", 80),
+                }  # fmt: skip
+                await app(scope, receive, send)
+                return sent
+
+            t0 = _time.monotonic()
+            sent = asyncio.run(disconnecting_request())
+            assert _time.monotonic() - t0 < 10  # left the queue, did not wait 15 s
+            assert sent[0]["status"] == 499
+            assert slow.entered == 1  # only the request holding the slot
+        finally:
+            slow.release.set()
+            t.join(30)
+
+
+def test_ask_aborts_before_the_provider_call_and_stores_nothing(
+    library, conn, store, bge, service_settings
+):
+    from figurefootnote.answer.service import AnswerAborted
+
+    fake = FakeAnswerProvider()
+    before = conn.execute("SELECT count(*) AS n FROM answers").fetchone()["n"]
+    with pytest.raises(AnswerAborted):
+        _ask(conn, store, bge, service_settings, fake, "East headcount", documents=["report"],
+             abort=lambda: True)  # fmt: skip
+    assert fake.calls == 0
+    assert conn.execute("SELECT count(*) AS n FROM answers").fetchone()["n"] == before
+
+
+def test_the_request_deadline_ends_provider_calls(library, conn, store, bge, service_settings):
+    a = _ask(conn, store, bge, service_settings, FakeAnswerProvider(), "East headcount",
+             documents=["report"], budget=CallBudget(5, deadline_s=0))  # fmt: skip
+    assert a["status"] == "provider_error" and a["error"].startswith("deadline:")
+
+
+def test_the_daily_call_cap_counts_this_backends_api_calls_only(
+    library, conn, store, bge, service_settings
+):
+    capped = service_settings.model_copy(update={"answer_max_calls_per_day": 12})  # = worst case
+    app = create_app(capped, store, embedder=bge, answer_provider=FakeAnswerProvider())
+    # An eval answer by the same backend does not count against the API's daily cap.
+    _ask(conn, store, bge, service_settings, FakeAnswerProvider(), "South headcount",
+         documents=["report"], source="eval", use_cache=True)  # fmt: skip
+    with TestClient(app) as client:
+        assert client.post("/api/answers", json=BODY).status_code == 200
+        r = client.post("/api/answers", json=BODY)
+        assert r.status_code == 429 and "daily answer budget used (1/12" in r.json()["detail"]
+        assert 60 <= int(r.headers["retry-after"]) <= 3600
+
+
+def test_eval_cache_survives_a_rebuild_because_the_evidence_key_is_content_only(
+    library, conn, store, bge, service_settings, pdfs
+):
+    fake = FakeAnswerProvider()
+    first = _ask(conn, store, bge, service_settings, fake, "Quarterly revenue chart for North",
+                 documents=["report"], source="eval", use_cache=True)  # fmt: skip
+    assert any(e.get("image_sha256") for e in first["evidence"])
+    library.ingest(str(pdfs["report"]), rebuild=True)  # new build, element and artifact IDs
+    again = _ask(conn, store, bge, service_settings, fake, "Quarterly revenue chart for North",
+                 documents=["report"], source="eval", use_cache=True)  # fmt: skip
+    assert again["cache_hit"] and fake.calls == 1
+
+
+# -- stage 5, parts D/E: readiness, caches across installs, backups --------------------------
+
+
+def test_readiness_and_readyz(library, conn, service_settings, store, bge, monkeypatch):
+    from figurefootnote import db as dbmod
+    from figurefootnote import ops
+
+    report = ops.readiness(conn, store, service_settings)
+    assert report["ready"], report
+    assert set(report["checks"]) >= {"database", "migrations", "object_store", "indexes", "models"}
+    app = create_app(service_settings, store, embedder=bge, answer_provider=FakeAnswerProvider())
+    with TestClient(app) as client:
+        r = client.get("/readyz")
+        assert r.status_code == 200 and r.json()["checks"]["answer_backend"]["detail"] == (
+            "fake/fake-answerer"
+        )
+        real = dbmod._migration_files
+        monkeypatch.setattr(dbmod, "_migration_files", lambda: [*real(), ("9999_future", "")])
+        r = client.get("/readyz")
+        assert (
+            r.status_code == 503
+            and "pending: 9999_future" in r.json()["checks"]["migrations"]["detail"]
+        )
+        assert client.get("/healthz").status_code == 200  # liveness is unaffected
+
+
+def test_a_cached_eval_answer_is_served_in_local_only_mode(
+    library, conn, store, bge, service_settings
+):
+    first = _ask(conn, store, bge, service_settings, FakeAnswerProvider(), "East headcount",
+                 documents=["report"], source="eval", use_cache=True)  # fmt: skip
+    local = service_settings.model_copy(update={"local_only": True})
+    hosted = OpenAIAnswerProvider("", FakeAnswerProvider.model)
+    hosted.provider, hosted.prompt_version = "fake", FakeAnswerProvider.prompt_version
+    again = _ask(conn, store, bge, local, hosted, "East headcount", documents=["report"],
+                 source="eval", use_cache=True)  # fmt: skip
+    assert again["cache_hit"] and again["id"] == first["id"]
+
+
+def test_caches_move_to_a_fresh_install_with_zero_model_calls(
+    ingestor, conn, store, bge, service_settings, pdfs, describer, tmp_path
+):
+    from figurefootnote import portable
+
+    ingestor.ingest(str(pdfs["report"]))
+    fake = FakeAnswerProvider()
+    _ask(conn, store, bge, service_settings, fake, "Quarterly revenue chart for North",
+         documents=["report"], source="eval", use_cache=True)  # fmt: skip
+    manifest = portable.export_caches(conn, tmp_path / "caches")
+    assert manifest["files"]["eval_answers.jsonl"]["rows"] == 1
+
+    # A "fresh install": no documents, builds, answers or cached results at all.
+    conn.execute(
+        "TRUNCATE answer_citations, answers, embeddings_768, representation_evidence,"
+        " representations, active_indexes, index_versions, element_annotations,"
+        " annotation_results, element_links, elements, pages, artifacts, active_builds,"
+        " builds, document_versions, ingest_requests, documents CASCADE"
+    )
+    store.delete_prefix("")
+    assert portable.import_caches(conn, tmp_path / "caches", only="annotations")[
+        "annotation_results"] == 2  # fmt: skip
+    calls = describer.calls
+    ingestor.ingest(str(pdfs["report"]))
+    assert describer.calls == calls  # the description came from the imported cache
+    assert portable.import_caches(conn, tmp_path / "caches", only="answers")["eval_answers"] == 1
+    again = _ask(conn, store, bge, service_settings, fake, "Quarterly revenue chart for North",
+                 documents=["report"], source="eval", use_cache=True)  # fmt: skip
+    assert again["cache_hit"] and fake.calls == 1
+    local_build = conn.execute("SELECT build_id FROM active_builds").fetchone()["build_id"]
+    assert again["pinned"]["report"]["build_id"] == str(local_build)  # this install's build
+    assert all(f"build={local_build}" in e["region_url"] for e in again["evidence"])
+    assert again["validation"]["imported"] is True
+    assert portable.import_caches(conn, tmp_path / "caches")["skipped"] == 3  # idempotent
+
+
+def test_object_backup_restores_into_another_bucket(library, store, service_settings, tmp_path):
+    import uuid
+
+    from figurefootnote import portable
+    from figurefootnote.storage import S3ObjectStore
+
+    summary = portable.backup_objects(store, tmp_path / "bk")
+    assert summary["objects"] > 0
+    other = S3ObjectStore.from_settings(
+        service_settings.model_copy(update={"s3_bucket": f"ff-test-{uuid.uuid4().hex[:10]}"})
+    )
+    try:
+        assert portable.restore_objects(other, tmp_path / "bk")["objects"] == summary["objects"]
+        import json as _json
+
+        key = next(iter(_json.loads((tmp_path / "bk" / "objects.json").read_text())["entries"]))
+        assert other.get(key) == store.get(key)
+        (tmp_path / "bk" / "objects" / key).write_bytes(b"tampered")
+        with pytest.raises(ValueError, match="sha256 does not match"):
+            portable.restore_objects(other, tmp_path / "bk")
+    finally:
+        other.delete_prefix("")
+        other.client.delete_bucket(Bucket=other.bucket)
+
+
+# -- end-user fixes: deleting a document, library links, /ask pre-selection ------------------
+
+
+def _count(conn, sql, *args):
+    return conn.execute(sql, args).fetchone()["n"]
+
+
+def test_deleting_a_document_removes_everything_about_it(
+    library, conn, store, bge, service_settings
+):
+    a = _ask(conn, store, bge, service_settings, FakeAnswerProvider(), "East headcount",
+             documents=["report"])  # fmt: skip
+    coll.create(conn, "both")
+    coll.add(conn, "both", ["report", "scan"])
+    builds = [r["id"] for r in conn.execute(
+        "SELECT b.id FROM builds b JOIN document_versions v ON v.id = b.document_version_id"
+        " JOIN documents d ON d.id = v.document_id WHERE d.key = 'report'")]  # fmt: skip
+    assert repo.delete_document(conn, store, "report", dry_run=True)["answers"] >= 1
+    assert _count(conn, "SELECT count(*) AS n FROM documents WHERE key = 'report'") == 1
+    res = repo.delete_document(conn, store, "report")
+    assert res["builds"] == len(builds) and res["objects"] > 0 and res["cached_results"] == 2
+    for sql in ("SELECT count(*) AS n FROM documents WHERE key = 'report'",
+                "SELECT count(*) AS n FROM builds WHERE id = ANY(%s)",
+                "SELECT count(*) AS n FROM answers WHERE id = %s"):  # fmt: skip
+        arg = () if "key" in sql else ((builds,) if "ANY" in sql else (a["id"],))
+        assert _count(conn, sql, *arg) == 0, sql
+    from figurefootnote.storage import build_prefix
+
+    assert not any(store.list_keys(build_prefix(b)) for b in builds)
+    assert coll.list_all(conn)[0]["documents"] == ["scan"]
+    assert _count(conn, "SELECT count(*) AS n FROM annotation_results") == 0  # report's only
+    res = retrieval.search(conn, bge, service_settings, "pressure valve inspection")
+    assert res["results"] and {r["document_key"] for r in res["results"]} == {"scan"}
+    with pytest.raises(LookupError):
+        repo.delete_document(conn, store, "report")
+
+
+def test_delete_with_keep_cache_makes_the_reingest_free(ingestor, conn, store, pdfs, describer):
+    ingestor.ingest(str(pdfs["report"]))
+    calls = describer.calls
+    assert repo.delete_document(conn, store, "report", keep_cache=True)["cached_results"] == 0
+    ingestor.ingest(str(pdfs["report"]), document_key="report")
+    assert describer.calls == calls
+
+
+def test_library_links_and_ask_preselection(library, service_settings, store, bge):
+    with TestClient(create_app(service_settings, store, embedder=bge,
+                               answer_provider=FakeAnswerProvider())) as client:  # fmt: skip
+        home = client.get("/").text
+        assert 'href="/ask?document=report"' in home and 'href="/search?document=report"' in home
+        assert "cited answers from your PDFs" in home
+        page = client.get("/ask", params={"document": "report"}).text
+        assert '<option value="report" selected>' in page
+        assert "Answering…" in page  # the submit button's busy label

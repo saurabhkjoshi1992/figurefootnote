@@ -39,7 +39,7 @@ from uuid import UUID, uuid4
 import psycopg
 import pypdfium2 as pdfium
 
-from figurefootnote import db
+from figurefootnote import db, progress
 from figurefootnote.config import Settings
 from figurefootnote.ingest import repository as repo
 from figurefootnote.ingest.fetch import (
@@ -144,9 +144,11 @@ class Ingestor:
         title: str | None = None,
         rebuild: bool = False,
         allow_degraded: bool = False,
+        source_label: str | None = None,
     ) -> IngestResult:
         """Ingest one PDF. Bad input raises FetchError/PdfError (logged as 'rejected');
-        any other exception is logged as 'failed' and re-raised."""
+        any other exception is logged as 'failed' and re-raised. `source_label` replaces
+        the recorded source (a browser upload is a temp file; it records 'upload:NAME')."""
         sha: str | None = None
         try:
             if document_key is not None:
@@ -157,6 +159,8 @@ class Ingestor:
                 timeout_s=self.settings.fetch_timeout_s,
             )
             sha = fetched.sha256
+            if source_label:
+                fetched.source_uri = source_label
             try:
                 pdf_doc = open_pdf(fetched.path)
                 try:
@@ -168,10 +172,10 @@ class Ingestor:
             finally:
                 fetched.cleanup()
         except INPUT_ERRORS as e:
-            self._log_attempt(source, sha, "rejected", str(e))
+            self._log_attempt(source_label or source, sha, "rejected", str(e))
             raise
         except BaseException as e:  # includes KeyboardInterrupt
-            self._log_attempt(source, sha, "failed", f"{type(e).__name__}: {e}")
+            self._log_attempt(source_label or source, sha, "failed", f"{type(e).__name__}: {e}")
             raise
 
     def _log_attempt(self, source: str, sha: str | None, outcome: str, detail: str) -> None:
@@ -373,6 +377,7 @@ class Ingestor:
             log.info("build %s staging for %s", build_id, fetched.source_uri)
             try:
                 parsed, stats = self._stage(conn, build_id, fetched.path, pdf_doc)
+                progress.report("validate")
                 report = validate_build(
                     conn,
                     self.store,
@@ -424,6 +429,7 @@ class Ingestor:
                         {**report.as_dict(), "index": prep.index.validation},
                         summary,
                     )
+                progress.report("activate")
                 act = repo.activate_checked(
                     conn,
                     build_id,
@@ -465,6 +471,7 @@ class Ingestor:
         self, conn: psycopg.Connection, build_id: UUID, path: Path, pdf_doc: pdfium.PdfDocument
     ) -> tuple[ParsedDocument, dict]:
         t0 = time.monotonic()
+        progress.report("parse", None, len(pdf_doc))
         parsed = self.parser.parse(path)
         parse_s = time.monotonic() - t0
         resolved = getattr(self.parser, "resolved_models", None)
@@ -481,6 +488,7 @@ class Ingestor:
         crops = fallbacks = dropped = 0
         t1 = time.monotonic()
         for page_no in range(1, len(pdf_doc) + 1):
+            progress.report("pages", page_no - 1, len(pdf_doc))
             page = pdf_doc[page_no - 1]
             try:
                 geom = page_geometry(page, page_no)

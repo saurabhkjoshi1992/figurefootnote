@@ -10,6 +10,8 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
+from figurefootnote.storage import build_prefix
+
 # -- documents and versions ------------------------------------------------------------
 
 
@@ -574,3 +576,69 @@ def build_summary(conn: psycopg.Connection, build_id: UUID) -> dict:
 
 def to_json(obj: Any) -> str:
     return json.dumps(obj, default=str, indent=2, sort_keys=True)
+
+
+# -- deleting a document ---------------------------------------------------------------------
+
+
+def delete_document(conn: psycopg.Connection, store, key: str, *, keep_cache: bool = False,
+                    dry_run: bool = False) -> dict:  # fmt: skip
+    """Remove a document completely: every version and build (any status) with their
+    pages, elements, renders, crops and index rows; its source PDF objects; its collection
+    memberships and ingest audit rows; and every stored answer whose evidence came from it
+    (answers quote their evidence). Cached figure results produced for its crops are purged
+    too, unless another document uses them or `keep_cache` (then a re-ingest is free).
+    Database rows go in one transaction, objects after it. `dry_run` only counts."""
+    doc = conn.execute("SELECT id FROM documents WHERE key = %s", (key,)).fetchone()
+    if doc is None:
+        raise LookupError(f"no document {key!r}")
+    did = doc["id"]
+    builds = [r["id"] for r in conn.execute(
+        "SELECT b.id FROM builds b JOIN document_versions v ON v.id = b.document_version_id"
+        " WHERE v.document_id = %s", (did,))]  # fmt: skip
+    sources = [
+        r["source_object_key"]
+        for r in conn.execute(
+            "SELECT source_object_key FROM document_versions WHERE document_id = %s", (did,)
+        )
+    ]
+    answer_ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM answers WHERE pinned ? %s OR evidence @> %s::jsonb"
+        " OR id IN (SELECT answer_id FROM answer_citations WHERE document_id = %s)",
+        (key, json.dumps([{"document_key": key}]), did))]  # fmt: skip
+    cache_ids = [] if keep_cache else [r["result_id"] for r in conn.execute(
+        "SELECT DISTINCT ea.result_id FROM element_annotations ea"
+        " WHERE ea.build_id = ANY(%s) AND ea.result_id IS NOT NULL"
+        "   AND NOT EXISTS (SELECT 1 FROM element_annotations o"
+        "                   WHERE o.result_id = ea.result_id AND NOT o.build_id = ANY(%s))",
+        (builds, builds))]  # fmt: skip
+    summary = {"document": key, "versions": len(sources), "builds": len(builds),
+               "answers": len(answer_ids), "cached_results": len(cache_ids)}  # fmt: skip
+    if dry_run:
+        return summary
+    with conn.transaction():
+        conn.execute("DELETE FROM answers WHERE id = ANY(%s)", (answer_ids,))  # citations cascade
+        conn.execute("DELETE FROM active_indexes WHERE document_id = %s", (did,))
+        conn.execute("DELETE FROM active_builds WHERE document_id = %s", (did,))
+        for b in builds:
+            for iv in conn.execute("SELECT id FROM index_versions WHERE build_id = %s", (b,)):
+                delete_index_rows(conn, iv["id"])
+            conn.execute("DELETE FROM element_annotations WHERE build_id = %s", (b,))
+            conn.execute("UPDATE pages SET render_artifact_id = NULL WHERE build_id = %s", (b,))
+            conn.execute("DELETE FROM element_links WHERE build_id = %s", (b,))
+            conn.execute("DELETE FROM elements WHERE build_id = %s", (b,))
+            conn.execute("DELETE FROM pages WHERE build_id = %s", (b,))
+            conn.execute("DELETE FROM artifacts WHERE build_id = %s", (b,))
+            conn.execute("DELETE FROM builds WHERE id = %s", (b,))
+        conn.execute("DELETE FROM annotation_results WHERE id = ANY(%s)", (cache_ids,))
+        conn.execute("DELETE FROM collection_documents WHERE document_id = %s", (did,))
+        conn.execute("DELETE FROM ingest_requests WHERE document_id = %s", (did,))
+        conn.execute("DELETE FROM document_versions WHERE document_id = %s", (did,))
+        conn.execute("DELETE FROM documents WHERE id = %s", (did,))
+    objects = 0
+    for b in builds:
+        objects += store.delete_prefix(build_prefix(b))
+    for k in sources:
+        objects += store.delete_prefix(k)
+    summary["objects"] = objects
+    return summary

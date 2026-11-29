@@ -1,0 +1,68 @@
+{# Ingest jobs panel: rendered into the library page and re-fetched from /library/jobs
+   every 2 s while a job is queued or running. #}
+{% macro dur(s) %}{% if s is none %}–{% elif s < 60 %}{{ s }} s{% else %}{{ s // 60 }} min {{ s % 60 }} s{% endif %}{% endmacro %}
+{% set steps = [("parse", "parse"), ("pages", "pages"), ("figures", "figures"), ("index", "index"), ("activate", "activate")] %}
+{% set order = {"parse": 0, "pages": 1, "validate": 1, "figures": 2, "describe": 2, "index": 3, "activate": 4} %}
+<div id="jobs-panel" data-active="{{ 'true' if jobs.active else 'false' }}">
+{% if jobs.jobs %}
+<h2>Uploads</h2>
+<table class="grid jobs">
+  <tbody>
+  {% for j in jobs.jobs %}
+  <tr class="job st-{{ j.status }}">
+    <td><b>{{ j.filename }}</b>
+      <div class="muted small">{{ j.page_count or "?" }} pages · {% if j.bytes < 104858 %}{{ ((j.bytes / 1024)|round(0, "ceil"))|int }} KB{% else %}{{ (j.bytes / 1048576)|round(1) }} MB{% endif %}{% if j.document_key %} · as {{ j.document_key }}{% endif %}{% if not j.describe_figures %} · no figure descriptions{% endif %}</div></td>
+    <td class="job-progress">
+    {% if j.status == "queued" %}
+      <span class="badge st-staging">queued</span>
+      <span class="small muted">waiting for the ingest worker (<code>figurefootnote worker</code>)</span>
+    {% elif j.status == "running" %}
+      {% set cur = order.get(j.phase, 0) %}
+      <ol class="steps">
+        {% for name, label in steps %}
+        <li class="{{ 'done' if loop.index0 < cur else ('current' if loop.index0 == cur else '') }}">{{ label }}</li>
+        {% endfor %}
+      </ol>
+      {% if j.total and j.phase in ("pages", "figures", "describe", "index") %}
+        <progress value="{{ j.done or 0 }}" max="{{ j.total }}"></progress>
+      {% else %}
+        <progress></progress>
+      {% endif %}
+      <div class="small">
+      {% if j.phase in (none, "parse") %}
+        reading the PDF (layout, tables, OCR where needed) · {{ dur(j.phase_elapsed_s or j.elapsed_s) }}
+        {% if j.parse_estimate_s %}<span class="muted"> · estimate ≈ {{ dur(j.parse_estimate_s) }} (median of earlier builds on this host)</span>{% endif %}
+      {% elif j.phase == "pages" %}rendering and storing pages: {{ j.done }} / {{ j.total }}
+      {% elif j.phase == "validate" %}checking the extraction
+      {% elif j.phase == "figures" %}classifying figures: {{ j.done }} / {{ j.total }}
+      {% elif j.phase == "describe" %}describing figures with the vision model: {{ j.done }} / {{ j.total }}
+      {% elif j.phase == "index" %}embedding chunks for search: {{ j.done }} / {{ j.total }}
+      {% elif j.phase == "activate" %}making it searchable
+      {% endif %}
+      <span class="muted"> · total {{ dur(j.elapsed_s) }}</span>
+      </div>
+      {% if j.stale %}<div class="detail warn small">No sign of life from the worker for over 2 minutes. Is <code>figurefootnote worker</code> still running?</div>{% endif %}
+    {% elif j.status == "done" %}
+      <span class="badge st-ok">done</span>
+      {% if j.doc_gone %}<span class="muted">{{ j.result.document_key }} (since deleted)</span>
+      {% elif j.result.document_key %}<a href="/documents/{{ j.result.document_key }}/pages/1">{{ j.result.document_key }}</a> · <a href="/ask?document={{ j.result.document_key }}">ask</a>{% endif %}
+      <span class="small muted">{{ j.result.message }} · {{ dur(j.elapsed_s) }}</span>
+    {% else %}
+      <span class="badge st-failed">{{ j.status }}</span>
+      <span class="small">{{ j.error or "" }}</span>
+    {% endif %}
+    </td>
+    <td class="small nowrap">
+    {% if allow_changes %}
+      {% if j.status == "queued" %}<button class="linkbtn" data-job="{{ j.id }}" data-action="cancel">cancel</button>
+      {% elif j.status in ("failed", "interrupted") %}<button class="linkbtn" data-job="{{ j.id }}" data-action="retry">retry</button> · <button class="linkbtn" data-job="{{ j.id }}" data-action="dismiss">dismiss</button>
+      {% elif j.status in ("done", "cancelled") %}<button class="linkbtn" data-job="{{ j.id }}" data-action="dismiss">dismiss</button>
+      {% endif %}
+    {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+</div>

@@ -102,3 +102,17 @@ def get(conn: psycopg.Connection, answer_id: UUID | str) -> dict | None:
         (answer_id,),
     ).fetchall()
     return row
+
+
+def calls_in_window(conn: psycopg.Connection, provider: str, source: str,
+                    hours: float = 24.0) -> tuple[int, float | None]:  # fmt: skip
+    """Provider HTTP attempts recorded for `provider` and `source` in the last `hours`,
+    and the seconds until the oldest of them leaves the window (None if there are none)."""
+    row = conn.execute(
+        "SELECT coalesce(sum(attempts), 0) AS n,"
+        "  extract(epoch FROM min(created_at) + make_interval(secs => %s) - now()) AS frees_in"
+        " FROM answers WHERE provider = %s AND source = %s AND attempts > 0"
+        "  AND created_at > now() - make_interval(secs => %s)",
+        (hours * 3600, provider, source, hours * 3600),
+    ).fetchone()
+    return int(row["n"]), (float(row["frees_in"]) if row["frees_in"] is not None else None)

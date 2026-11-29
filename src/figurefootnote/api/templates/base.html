@@ -5,13 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}figurefootnote{% endblock %}</title>
   <link rel="stylesheet" href="/static/inspect.css">
+  {% block head %}{% endblock %}
 </head>
 <body>
   <header class="top">
     <a class="brand" href="/">figurefootnote</a>
-    <span class="muted">evidence inspector · stage 3</span>
-    <a href="/search">search</a>
+    <span class="muted">cited answers from your PDFs · {{ version }}</span>
+    <a href="/">library</a>
     <a href="/ask">ask</a>
+    <a href="/search">search</a>
+    <a href="/models">models</a>
   </header>
   <main>{% block body %}{% endblock %}</main>
 </body>

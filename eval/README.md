@@ -33,7 +33,22 @@ uv run figurefootnote eval answers --dataset eval/dev.jsonl --kinds figure,table
 
 Completed eval answers are cached in the `answers` table (keyed by question, evidence package, model, prompt and answer settings), so a re-run makes no new calls unless something changed.
 
-All questions are `split: dev`. There is no held-out split yet; the eval CLI refuses held-out questions unless `--allow-held-out` is passed (reserved for stage 5).
+## `held_out.jsonl` (stage 5)
+
+31 questions, `split: held_out`, all `"reviewed": false` until the owner approves them: 25 answerable and 6 unanswerable (h026 and h030 are false-premise questions, marked `false_premise: true`). About half are about two documents added for this set, the ResNet paper (`resnet-1512.03385`, born-digital) and NACA TN 708 (`naca-tn-708`, a 1939 typewritten scan); the rest are new questions on the existing library.
+
+Scoring of the two false-premise questions: they count as handled when the model abstains, or when it answers and its answer contains every key fact of the correction (h026: the 1202-layer net was a CIFAR-10 experiment; h030: South's revenue grew). They are reported as `false_premise_handled`, apart from the other unanswerables.
+
+Protocol:
+- Gold boxes and key facts come from the PDFs themselves: phrase positions from each PDF's own text layer, figure and scan regions measured on page renders, and every box checked on a contact sheet of crops. Table values on scans were read from the page image, not the OCR layer.
+- The system was never run on these questions before they were frozen. The file's sha256 at freeze time is `62181fd623518f02623b77c89f489c4d80d7f368ca7507cd6ccb5241036334ac`.
+- Both eval CLIs refuse held-out questions unless `--allow-held-out` is passed. The official run happens once, after owner review; any later system change is reported as post-held-out.
+
+## The library (`library.json`)
+
+Every document of the evaluation library with its source (URL, derivation recipe or fixture generator), sha256 and ingest key. `uv run python scripts/fetch_library.py` rebuilds `data/` and refuses any mismatch.
+
+All dev questions are `split: dev`. There is no held-out split yet; the eval CLI refuses held-out questions unless `--allow-held-out` is passed (reserved for stage 5).
 
 ```bash
 uv run figurefootnote eval retrieval --dataset eval/dev.jsonl              # lexical, dense, hybrid

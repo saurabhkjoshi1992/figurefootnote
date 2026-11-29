@@ -28,6 +28,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
+from figurefootnote import progress
 from figurefootnote.enrich.classifier import FigureClassifier
 from figurefootnote.enrich.describer import (
     CallBudget,
@@ -345,7 +346,9 @@ def enrich_build(
     policy = _policy_skip(settings, describer)
     queue: list[tuple[dict, bytes, FigureContext, list[str], dict | None]] = []
 
-    for pic in _pictures(conn, build_id):
+    pictures = _pictures(conn, build_id)
+    for i, pic in enumerate(pictures):
+        progress.report("figures", i, len(pictures))
         stats.pictures += 1
         eid = pic["id"]
         if pic["crop_status"] != "cropped" or not pic["object_key"]:
@@ -432,6 +435,7 @@ def enrich_build(
 
     # Hosted calls run concurrently; results are written here, on the main thread.
     if queue:
+        progress.report("describe", 0, len(queue))
         workers = max(1, settings.vlm_max_concurrency)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
@@ -439,7 +443,8 @@ def enrich_build(
                 for pic, png, ctx, printed, prev in queue
             }
             try:
-                for fut in as_completed(futures):
+                for n_done, fut in enumerate(as_completed(futures), 1):
+                    progress.report("describe", n_done, len(queue))
                     pic, ctx, printed, prev = futures[fut]
                     eid, sha = pic["id"], pic["sha256"]
                     try:

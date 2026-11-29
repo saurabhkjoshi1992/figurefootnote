@@ -2,11 +2,11 @@
 {% block title %}ask · figurefootnote{% endblock %}
 {% block body %}
 <h1>Ask the library</h1>
-<form class="ask" method="post" action="/ask">
+<form class="ask" method="post" action="/ask" onsubmit="this.querySelector('button').disabled = true; this.querySelector('button').textContent = 'Answering… (usually 5–15 s)';">
   <textarea name="q" rows="3" cols="80" placeholder="Ask a question about the documents" required autofocus>{{ (form.get("q") or [""])[0] }}</textarea>
   <div class="small">
     scope:
-    <select name="document" multiple size="1" title="documents (none = whole library)">
+    <select name="document" multiple size="{{ [docs|selectattr('build_id')|list|length, 6]|min or 1 }}" title="documents (none = whole library; Ctrl/Cmd-click for several)">
       {% for d in docs if d.build_id %}<option value="{{ d.key }}"{% if d.key in form.get("document", []) %} selected{% endif %}>{{ d.key }}</option>{% endfor %}
     </select>
     <select name="collection" title="collection (union with the documents)">
@@ -14,12 +14,54 @@
       {% for c in collections %}<option value="{{ c.key }}"{% if c.key in form.get("collection", []) %} selected{% endif %}>{{ c.key }} ({{ c.documents|length }})</option>{% endfor %}
     </select>
     <label><input type="checkbox" name="no_images" value="1"{% if form.get("no_images") %} checked{% endif %}> no images</label>
+    {% if choices %}
+    {% set picked = (form.get("model") or [default_choice])[0] or default_choice %}
+    {% set providers = choices|map(attribute="provider")|unique|list %}
+    <span class="pick">
+      <select id="provider-pick" hidden title="provider">
+        {% for p in providers %}{% set mine = choices|selectattr("provider", "equalto", p)|list %}{% set usable_here = mine|selectattr("usable")|list %}<option value="{{ p }}"{% if picked and picked.startswith(p ~ ":") %} selected{% endif %}{% if not usable_here %} disabled{% endif %}>{{ p }}{% if not usable_here %} ({{ mine[0].why }}){% endif %}</option>{% endfor %}
+      </select>
+      <select name="model" id="model-pick" title="model (configured in .env or on the models page)">
+        {% for p in providers %}<optgroup label="{{ p }}" data-provider="{{ p }}">
+          {% for c in choices if c.provider == p %}<option value="{{ c.value }}" data-provider="{{ p }}"{% if c.value == picked %} selected{% endif %}{% if not c.usable %} disabled{% endif %}>{{ c.model }}{% if not c.usable %} ({{ c.why }}){% endif %}</option>{% endfor %}
+        </optgroup>{% endfor %}
+      </select>
+    </span>
+    {% endif %}
+    <a class="small" href="/models" title="add or remove answer models">models…</a>
     <button>Ask</button>
   </div>
 </form>
+<script>
+(function () {
+  // Provider first, then a model from that provider. Without JS the grouped model list
+  // alone works the same.
+  const prov = document.getElementById("provider-pick"), model = document.getElementById("model-pick");
+  if (!prov || !model) return;
+  prov.hidden = false;
+  function filter(keepSelection) {
+    let first = null;
+    for (const g of model.querySelectorAll("optgroup")) {
+      const on = g.dataset.provider === prov.value;
+      g.hidden = !on;
+      for (const o of g.querySelectorAll("option")) { o.hidden = !on; if (on && !o.disabled && !first) first = o; }
+    }
+    const cur = model.selectedOptions[0];
+    if (!keepSelection || !cur || cur.dataset.provider !== prov.value || cur.disabled) {
+      if (first) first.selected = true;
+    }
+  }
+  prov.addEventListener("change", () => filter(false));
+  if (prov.selectedOptions[0] && prov.selectedOptions[0].disabled) {
+    const ok = [...prov.options].find((o) => !o.disabled);
+    if (ok) ok.selected = true;
+  }
+  filter(true);
+})();
+</script>
 {% if error %}<div class="detail warn">{{ error }}</div>{% endif %}
 <p class="small muted">
-  {% if provider %}Answers are written by <b>{{ provider.provider }}/{{ provider.model }}</b> from retrieved evidence only; every citation is checked against the evidence that was sent.
+  {% if provider or choices|selectattr("usable")|list %}Answers are written by the model you pick{% if provider %} (default <b>{{ provider.provider }}/{{ provider.model }}</b>){% endif %} from retrieved evidence only; every citation is checked against the evidence that was sent. The question and the evidence excerpts (text and images) go to the provider of the model you pick (offered here: {% for p in (choices|map(attribute="provider")|unique|list) %}{{ {"openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Google"}.get(p, p) }}{% if not loop.last %}, {% endif %}{% endfor %}).
   {% else %}No answer provider is configured (FF_ANSWER_PROVIDER): questions are stored as <code>policy_blocked</code>.{% endif %}
 </p>
 {% if recent %}

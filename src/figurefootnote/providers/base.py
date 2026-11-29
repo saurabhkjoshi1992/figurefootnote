@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 
 class ProviderError(Exception):
@@ -20,12 +21,26 @@ class ProviderError(Exception):
 
 class CallBudget:
     """Thread-safe cap on model calls (and optionally estimated cost) for one run. Every
-    HTTP attempt takes one unit, so retries count against the cap too."""
+    HTTP attempt takes one unit, so retries count against the cap too.
 
-    def __init__(self, max_calls: int, max_cost: float | None = None) -> None:
+    `deadline_s` (optional) bounds wall time from creation: adapters start no attempt
+    after it and shorten their timeouts to what is left (`remaining`)."""
+
+    def __init__(
+        self, max_calls: int, max_cost: float | None = None, deadline_s: float | None = None
+    ) -> None:
         self.max_calls, self.max_cost = max_calls, max_cost
         self.calls, self.cost = 0, 0.0
+        self.deadline = time.monotonic() + deadline_s if deadline_s is not None else None
         self._lock = threading.Lock()
+
+    def remaining(self) -> float | None:
+        """Seconds left before the deadline (None: no deadline)."""
+        return None if self.deadline is None else self.deadline - time.monotonic()
+
+    def expired(self) -> bool:
+        left = self.remaining()
+        return left is not None and left <= 0
 
     def try_acquire(self) -> bool:
         with self._lock:

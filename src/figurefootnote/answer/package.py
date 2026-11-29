@@ -21,6 +21,8 @@
      c. other table crops
      d. a page render for page results whose text came from OCR (text_source ocr/mixed)
    Images are downscaled to FF_ANSWER_IMAGE_MAX_PX on the longest side.
+   The answer backend's profile (providers.registry) can tighten every limit and can
+   withhold images altogether (a text-only model), see `limits_for`.
 4. The record (stored verbatim in answers.evidence) has text hashes and artifact IDs,
    never image bytes.
 """
@@ -43,6 +45,52 @@ from figurefootnote.storage import ObjectStore
 _NUMS = re.compile(r"[-+−]?\d[\d,]*(?:\.\d+)?")
 _FLAT_SUPERSCRIPT = re.compile(r"[·×✕*]\s*10\d{1,3}\b")
 KIND_LABEL = {"passage": "Passage", "table": "Table", "figure": "Figure", "page": "Page text"}
+
+
+# What identifies an evidence package for caching: its content only. Build, index,
+# element, document and artifact UUIDs differ on every fresh install of the same library,
+# so they are stored with the package but never hashed (`content_view`).
+CONTENT_KEYS = (
+    "id", "kind", "document_key", "document_title", "page_no", "bbox", "text_sha256", "derived",
+    "derived_model", "image_sha256", "image_kind", "suspect_text",
+)  # fmt: skip
+
+
+def content_view(record: list[dict]) -> list[dict]:
+    return [{k: item.get(k) for k in CONTENT_KEYS} for item in record]
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Effective packing limits: the FF_* settings, tightened by the provider's profile."""
+
+    images: bool
+    max_images: int
+    image_max_px: int
+    text_tokens: int
+    images_withheld: str | None = None  # why no images are sent, when the profile says so
+
+
+def limits_for(settings, profile=None, *, images: bool = True) -> Limits:
+    """`profile` is a providers.registry.ProviderProfile (or None: settings only). A
+    profile can only tighten the settings, so backends without limits of their own pack
+    exactly as configured."""
+
+    def tighter(configured: int, own: int | None) -> int:
+        return configured if own is None else min(configured, own)
+
+    withheld = None
+    if images and profile is not None and not profile.supports_images:
+        withheld = f"{profile.name} does not take images"
+    return Limits(
+        images=images and withheld is None,
+        max_images=tighter(settings.context_images, getattr(profile, "max_images", None)),
+        image_max_px=tighter(settings.answer_image_max_px, getattr(profile, "max_image_px", None)),
+        text_tokens=tighter(
+            settings.context_text_tokens, getattr(profile, "max_evidence_tokens", None)
+        ),
+        images_withheld=withheld,
+    )
 
 
 @dataclass
@@ -138,13 +186,16 @@ def evidence_package(
     collection: str | None = None,
     mode: str = "hybrid",
     images: bool = True,
+    limits: Limits | None = None,
 ) -> Package:
     res = retrieval.search(
         conn, embedder, settings, question, documents=documents, collection=collection,
         mode=mode, limit=settings.answer_top_k, expand=False,
     )  # fmt: skip
     results = res["results"]
-    budget = _Budget(settings.context_text_tokens, embedder.tokenizer)
+    lim = limits or limits_for(settings, images=images)
+    images = lim.images
+    budget = _Budget(lim.text_tokens, embedder.tokenizer)
     omitted: list[str] = []
     ids = [UUID(e) for r in results for e in r["element_ids"]]
     els = {
@@ -258,7 +309,7 @@ def evidence_package(
 
     # Images by priority, then rank, within the image budget.
     by_rank = {it.meta["rank"]: it for it in items}
-    left = settings.context_images
+    left = lim.max_images
     for prio, rank, art, kind in sorted(image_wants, key=lambda w: (w[0], w[1])):
         it = by_rank.get(rank)
         if it is None:
@@ -266,13 +317,16 @@ def evidence_package(
         if left <= 0:
             omitted.append(f"rank {rank}: {kind} over the image budget")
             continue
-        row = conn.execute("SELECT object_key FROM artifacts WHERE id = %s", (art,)).fetchone()
+        row = conn.execute(
+            "SELECT object_key, sha256 FROM artifacts WHERE id = %s", (art,)
+        ).fetchone()
         if row is None:
             omitted.append(f"rank {rank}: {kind} artifact missing")
             continue
-        it.image = _png_capped(store.get(row["object_key"]), settings.answer_image_max_px)
+        it.image = _png_capped(store.get(row["object_key"]), lim.image_max_px)
         it.image_kind = kind
         it.meta["image_artifact_id"] = str(art)
+        it.meta["image_sha256"] = row["sha256"].strip()
         it.meta["image_priority"] = prio
         left -= 1
     # An item kept only for its image, whose image did not fit, carries nothing: drop it.
@@ -290,6 +344,7 @@ def evidence_package(
             "id": it.id,
             "kind": it.kind,
             "document_key": it.document_key,
+            "document_title": it.document_title,  # the model sees it
             "page_no": it.page_no,
             "text": it.text,
             "text_sha256": _sha(it.text),

@@ -81,6 +81,29 @@ def _with_db(url: str, name: str) -> str:
     return urlunparse(u._replace(path=f"/{name}"))
 
 
+def _drop_stale_test_buckets(base: Settings, older_than_s: float = 1800) -> None:
+    """A killed test session cannot delete its temporary bucket, and each leftover bucket
+    holds SeaweedFS volumes until writes fail ("Not enough data nodes"). Remove ff-test-*
+    buckets older than 30 minutes; never any other bucket."""
+    import datetime as dt
+
+    try:
+        client = S3ObjectStore.from_settings(base).client
+        now = dt.datetime.now(dt.UTC)
+        for b in client.list_buckets()["Buckets"]:
+            if (
+                b["Name"].startswith("ff-test-")
+                and (now - b["CreationDate"]).total_seconds() > older_than_s
+            ):
+                stale = S3ObjectStore.from_settings(
+                    base.model_copy(update={"s3_bucket": b["Name"]})
+                )
+                stale.delete_prefix("")
+                client.delete_bucket(Bucket=b["Name"])
+    except Exception:  # the store may be down; the bucket check below reports that
+        pass
+
+
 @pytest.fixture(scope="session")
 def service_settings() -> Settings:
     base = Settings()
@@ -99,6 +122,8 @@ def service_settings() -> Settings:
             "vlm_model": None,
             "answer_provider": None,
             "answer_model": None,
+            "answer_models": "",  # FF_ANSWER_MODELS in .env must not leak in
+            "ui_allow_changes": True,
             # Tests set their own budgets; caps exported in the shell must not leak in.
             "vlm_max_calls_per_run": 150,
             "vlm_max_cost_per_run": None,
@@ -112,6 +137,7 @@ def service_settings() -> Settings:
         }
     )
     store = S3ObjectStore.from_settings(settings)
+    _drop_stale_test_buckets(base)
     try:
         store.ensure_bucket()
     except Exception as e:
@@ -142,7 +168,7 @@ def clean(service_settings, store, conn):
         " embeddings_768, representation_evidence, representations, active_indexes,"
         " index_versions, element_annotations, annotation_results,"
         " element_links, elements, pages, artifacts, active_builds, builds,"
-        " document_versions, ingest_requests, documents CASCADE"
+        " document_versions, ingest_requests, ingest_jobs, answer_models, documents CASCADE"
     )
     store.delete_prefix("")
     yield
