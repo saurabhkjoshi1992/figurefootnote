@@ -96,4 +96,5 @@ button.danger { padding: 4px 12px; border: 1px solid #c92a2a; background: #fff5f
 button.danger:disabled { opacity: .5; cursor: default; }
 .nowrap { white-space: nowrap; }
 .pick { display: inline-flex; gap: 4px; align-items: center; }
+.pick select { max-width: 18em; }
 form.inline { display: inline; margin: 0; }

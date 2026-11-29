@@ -11,3 +11,7 @@ eval/runs/
 
 # database and object-store backups (scripts/backup.sh)
 backups/
+
+# local UI walk-through (Playwright, run via uvx) and its screenshots: not part of the app
+scripts/ui_screenshots.py
+docs/screenshots/

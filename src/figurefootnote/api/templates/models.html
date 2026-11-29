@@ -5,13 +5,12 @@
 <p class="small">These are the only models the <a href="/ask">ask</a> page offers. Models set in <code>.env</code> (<code>FF_ANSWER_MODEL</code>, <code>FF_ANSWER_MODELS</code>) are fixed here; models added on this page can be removed. A model can be used once its provider's API key is in <code>.env</code>.</p>
 {% if notice %}<div class="notice">{{ notice }}</div>{% endif %}
 {% if error %}<div class="detail warn">{{ error }}</div>{% endif %}
-{% set by_provider = choices|groupby("provider") %}
 <table class="grid">
   <thead><tr><th>provider</th><th>model</th><th>status</th><th>from</th><th></th></tr></thead>
   <tbody>
-  {% for p, items in by_provider %}{% for c in items %}
+  {% for c in choices %}
   <tr>
-    <td>{{ p }}</td>
+    <td>{{ c.provider }}</td>
     <td><code>{{ c.model }}</code>{% if c.value == default_choice %} <span class="badge st-ok">default</span>{% endif %}</td>
     <td>{% if c.usable %}<span class="badge st-ok">ready</span>{% else %}<span class="badge st-failed">not usable</span> <span class="small">{{ c.why }}</span>{% endif %}</td>
     <td class="small">{{ ".env" if c.source == "env" else "added here" }}</td>
@@ -21,7 +20,7 @@
         <button class="linkbtn">remove</button>
       </form>{% endif %}</td>
   </tr>
-  {% endfor %}{% else %}
+  {% else %}
   <tr><td colspan="5" class="muted">No answer model is configured.</td></tr>
   {% endfor %}
   </tbody>

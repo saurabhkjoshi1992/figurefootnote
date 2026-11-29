@@ -1,4 +1,4 @@
-# Ports bind to localhost only. Third-party images are pinned by digest (stage 5).
+# Ports bind to localhost only (the web app: unless FF_API_BIND says otherwise). Third-party images are pinned by digest (stage 5).
 # App containers run with HF_HUB_OFFLINE=1 after the one-shot `models` service has
 # fetched every pinned model into the `models` volume.
 # Postgres + pgvector: metadata, active-build pointers (later FTS + vectors).
@@ -78,7 +78,8 @@ services:
       - path: .env
         required: false
     environment: *app-env  # takes precedence over values from .env
-    ports: ["127.0.0.1:${FF_API_PORT:-8000}:8000"]
+    # FF_API_BIND=0.0.0.0 serves other machines (a server); default: this machine only.
+    ports: ["${FF_API_BIND:-127.0.0.1}:${FF_API_PORT:-8000}:8000"]
     volumes:
       - models:/models
       - ./data:/app/data:ro

@@ -89,7 +89,28 @@ docker compose exec api figurefootnote doctor          # every line "ok", then "
 
 `migrate` and `models` show as exited: they are one-shot jobs, and exit code 0 is correct.
 
-Open **http://127.0.0.1:8000** in your browser. The library is empty until you add a PDF.
+On your own computer, open **http://127.0.0.1:8000** in your browser. On a server, see §3.4. The library is empty until you add a PDF.
+
+### 3.4 On your computer or on a server
+
+By default the web app only accepts connections from the machine it runs on (`FF_API_BIND=127.0.0.1` in `.env`). That is all you need on a laptop or desktop.
+
+On a server (for example a cloud VM), pick one of these:
+
+**A. Open the app's port** (to use it from any browser you allow):
+1. In `.env`, set `FF_API_BIND=0.0.0.0` (and `FF_API_PORT` if 8000 is taken), then apply it: `docker compose --profile app up -d --force-recreate api`.
+2. Allow inbound TCP on that port in the server's firewall. On AWS EC2 this is the instance's **security group**: add an inbound rule for TCP 8000 with source **My IP**, not `0.0.0.0/0`. (Other clouds have the same idea under "firewall rules" or "network security group".)
+3. Open `http://<server-public-ip>:8000`.
+
+Read this before opening the port: figurefootnote has **no login and no HTTPS**. Anyone who can reach the port can ask questions (paid calls on your keys) and, unless `FF_UI_ALLOW_CHANGES=false`, upload and delete documents and add models; traffic, including your questions and the answers, is not encrypted. So restrict the source to your own IP, set `FF_ANSWER_MAX_CALLS_PER_DAY`, and for anything longer-lived put a reverse proxy with HTTPS and a password in front of it (§12).
+
+**B. Keep the port closed and use an SSH tunnel** (when only SSH, port 22, is open). Leave `FF_API_BIND` at `127.0.0.1` and, on your own computer, run:
+
+```bash
+ssh -L 8000:127.0.0.1:8000 <user>@<server-address>        # add -i key.pem if you use a key file
+```
+
+While that SSH session is open, **http://127.0.0.1:8000** on your computer shows the app on the server. Nothing is exposed to the internet, and the traffic is encrypted by SSH. If port 8000 is busy on your computer, use another local port: `-L 8080:127.0.0.1:8000` and open `http://127.0.0.1:8080`.
 
 ## 4. Add your PDFs
 
@@ -261,11 +282,11 @@ Everything else (your files, page images, the database) stays in the local Docke
 
 ## 12. Running it for other people
 
-- **Network:** the app listens on `127.0.0.1:8000` only, so it is reachable from this machine only. To serve others, put a reverse proxy with authentication (and HTTPS) in front of it. figurefootnote has no user accounts.
+- **Network:** by default the app listens on `127.0.0.1:8000`, reachable from that machine only; §3.4 shows how to open it or tunnel to it. To serve other people, put a reverse proxy with HTTPS and authentication (for example Caddy or nginx with a password) in front of it, and let only the proxy reach port 8000. figurefootnote has no user accounts.
 - **Who can change things:** anyone who can reach the app can upload and delete documents and add models. Set `FF_UI_ALLOW_CHANGES=false` in `.env` to turn those off (the buttons disappear and the endpoints answer 403); you then add PDFs from the command line (§4.2).
 - **Spending:** set `FF_ANSWER_MAX_CALLS_PER_DAY`. Forms only accept submissions from the app's own pages.
 - **Health checks:** `/healthz` (the process is up) and `/readyz` (database, migrations, file store, search index and models are all ready; HTTP 503 otherwise). `docker compose exec api figurefootnote doctor` prints the same checks.
-- **Port already in use?** Set `FF_API_PORT=8080` (or another) in your shell or in a `.env` next to `compose.yaml` before `up`; the same goes for `FF_PG_PORT` (5432) and `FF_S3_PORT` (8333).
+- **Port already in use?** Set `FF_API_PORT=8080` (or another) in `.env` before `up`; for the database and file store, `FF_PG_PORT` (5432) and `FF_S3_PORT` (8333). These two always stay on localhost.
 
 ## 13. Stopping, upgrading and backing up
 
@@ -306,6 +327,7 @@ Start with `docker compose --profile app ps` and the logs: `docker compose logs 
 |---|---|
 | `up` fails with "permission denied" on the Docker socket (Linux) | Add your user to the `docker` group and log in again |
 | `up` fails with "port is already allocated" | Another program uses 8000, 5432 or 8333; see "Port already in use" in §12 |
+| The app works on the server but not from your browser | With `FF_API_BIND=127.0.0.1` it is local only: use the SSH tunnel, or set `FF_API_BIND=0.0.0.0` **and** allow the port in the security group / firewall (§3.4). Check with `docker compose --profile app ps`: the api line shows `0.0.0.0:8000->8000` when it is open |
 | `models` exits with an error | It needs internet the first time; check the connection and run `docker compose --profile app up -d` again |
 | `api` stays "starting" or "unhealthy" | `docker compose exec api figurefootnote doctor` names the failing check; `docker compose logs migrate models api` |
 | `doctor` says migrations are pending | `docker compose --profile app up -d` (re-runs `migrate`) |
