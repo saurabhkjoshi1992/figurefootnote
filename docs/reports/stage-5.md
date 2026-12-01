@@ -1,6 +1,6 @@
 # Stage 5 report: held-out evaluation, operational checks, reproducible release
 
-Date: 2026-11-29. Plan: [docs/stage-5-plan.md](../stage-5-plan.md) (parts A–E, approved the same day). Release notes: [docs/releases/0.1.0.md](../releases/0.1.0.md).
+Date: 2026-11-29. . Release notes: [docs/releases/0.1.0.md](../releases/0.1.0.md).
 
 Host: aarch64, 8 vCPU, 30 GB RAM, **no GPU**; Postgres 17 with pgvector 0.8.7; SeaweedFS 4.55.
 

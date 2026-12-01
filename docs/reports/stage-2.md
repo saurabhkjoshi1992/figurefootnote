@@ -1,6 +1,6 @@
 # Stage 2 report: visual enrichment, local embeddings, baseline retrieval evaluation
 
-Date: 2026-11-28. Plan: [docs/stage-2-plan.md](../stage-2-plan.md) (revised the same day; decisions in its §5).
+Date: 2026-11-28.
 
 Host: the same as stage 1 (aarch64, 8 vCPU, 30 GB RAM, **no GPU**), Postgres 17 with pgvector 0.8.7.
 

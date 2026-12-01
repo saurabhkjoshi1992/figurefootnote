@@ -1,6 +1,6 @@
 # Stage 3 report: cited multimodal answers and the evidence UI
 
-Date: 2026-11-29. Plan: [docs/stage-3-plan.md](../stage-3-plan.md) (approved 2026-11-28).
+Date: 2026-11-29.
 
 Host: the same as stages 1–2 (aarch64, 8 vCPU, 30 GB RAM, **no GPU**), Postgres 17 with pgvector 0.8.7.
 
