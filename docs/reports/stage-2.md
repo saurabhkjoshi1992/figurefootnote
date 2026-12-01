@@ -242,7 +242,7 @@ It found the following:
 | A `printed` point without `y_text` passed if `y` equalled an axis tick | `printed` now requires `y_text`, whose numbers must all be printed, with `y` among them; unit test |
 | Exact search had no tiebreak at the LIMIT boundary | `representation_id` tiebreak |
 | Nits: `already_ok` counts on the `only_missing` path; NUL in a search query caused a 500; reversed gold bboxes never matched; cost cap without prices never trips | counted; stripped; rejected on load; warning logged |
-| The description cache key ignores the prompt context (caption, heading, printed text), so fixing a wrong caption link later still serves the description written under the wrong caption (§6.4) | **decided (B, 2026-11-28)**: the context becomes part of the cache key, with a free backfill of existing results and a stale-description fallback. Scheduled as the first step of stage 3 (`docs/stage-3-plan.md` §0) |
+| The description cache key ignores the prompt context (caption, heading, printed text), so fixing a wrong caption link later still serves the description written under the wrong caption (§6.4) | **decided (B, 2026-11-28)**: the context becomes part of the cache key, with a free backfill of existing results and a stale-description fallback. Scheduled as the first step of stage 3. |
 
 ## 8. Pending (not executed in this stage)
 
