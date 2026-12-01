@@ -6,7 +6,9 @@ __pycache__/
 .env
 data/
 tests/fixtures/generated/
-
+docs/stage-2-plan.md
+docs/stage-3-plan.md
+docs/stage-5-plan.md
 eval/runs/
 
 # database and object-store backups (scripts/backup.sh)
